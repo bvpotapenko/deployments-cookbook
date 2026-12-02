@@ -113,6 +113,31 @@ compile and graph costs.
 | `SERVE_SGLANG_STASH_DIR` | `/scratch/serve-sglang-ocr-stash`, else `/tmp/serve-sglang-ocr-stash` | where the patch layer writes the full-vocabulary float32 rows. The name differs from llm-sglang's, so both servers can share one host. |
 | `SERVE_MODEL_ID` / `SERVE_MODEL_REVISION` | derived from the weights | override the reported identity. A flat weights directory reports its basename. |
 
+## Maximum public FP32 profile
+
+Keep the model weights, activations, vision path, and KV cache in BF16, then
+enable every supported SGLang FP32 control for this model:
+
+```bash
+export SERVE_DTYPE=bfloat16
+export SERVE_SGLANG_ATTENTION_BACKEND=triton
+export SERVE_SGLANG_DETERMINISTIC=1
+export SERVE_SGLANG_FP32_LM_HEAD=1
+export SERVE_SGLANG_TRITON_ATTN_REDUCE_FP32=1
+export NVIDIA_TF32_OVERRIDE=0
+export SGLANG_RETURN_ORIGINAL_LOGPROB=1
+```
+
+The deployment reports the resolved dtype and engine settings in its startup
+log. `SGLANG_RETURN_ORIGINAL_LOGPROB=1` keeps the pre-sampler log-probability
+path, and the deployment stores those rows as float32. DeepSeek-OCR-2 has no
+Mamba state, so `mamba_ssm_dtype=float32` has no effect. SGLang offers no
+float32 KV-cache dtype. A strict `SERVE_DTYPE=float32` launch is unsupported
+on this path because SGLang's RMSNorm kernel rejects float32 during startup.
+The vision implementation also casts image features to the BF16 vision-model
+weights. This profile therefore captures the maximum FP32 computation exposed
+by public SGLang controls without changing model or kernel code.
+
 ## Models
 
 ### deepseek-ai/DeepSeek-OCR-2
