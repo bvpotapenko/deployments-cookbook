@@ -130,7 +130,7 @@ def main() -> int:
     checkpoint = Path(args.model)
     processor = AutoProcessor.from_pretrained(checkpoint)
     model = AutoModelForMultimodalLM.from_pretrained(
-        checkpoint, dtype="bfloat16", device_map="auto"
+        checkpoint, dtype=os.environ.get("SERVE_DTYPE", "bfloat16"), device_map="auto"
     )
     model.eval()
     # The native config keeps the language model's fields under text_config.
@@ -145,7 +145,8 @@ def main() -> int:
         "model_revision": model_revision,
         "tokenizer_id": str(checkpoint),
         "engine": f"transformers {transformers.__version__}",
-        "dtype": "bfloat16",
+        "dtype": str(next(model.parameters()).dtype).removeprefix("torch."),
+        "floating_parameter_dtypes": sorted({str(p.dtype) for p in model.parameters() if p.is_floating_point()}),
         "device": "+".join(str(d) for d in devices),
         "vocab_size": vocab_size,
         "torch_version": torch.__version__,

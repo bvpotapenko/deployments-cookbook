@@ -1,5 +1,7 @@
 # Run Book: mllm-sglang
 
+For A100 precision settings and measured kernel limits, see the [CUDA precision runbook](../precision-a100.md).
+
 This deployment serves Qwen/Qwen3.8-27B with SGLang 0.5.23. The model runs
 the native `qwen3_5` architecture (the multimodal path inherits Qwen3-VL);
 the units are short videos. One process serves the full-vocabulary

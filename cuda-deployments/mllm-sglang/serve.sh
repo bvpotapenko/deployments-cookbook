@@ -121,9 +121,9 @@ export PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}"
 # patch layer resolves the same default in the scheduler processes, whose
 # environment sglang replaces.
 if [[ -d /scratch && -w /scratch ]]; then
-  export SERVE_SGLANG_STASH_DIR="/scratch/serve-sglang-ocr-stash"
+  export SERVE_SGLANG_STASH_DIR="/scratch/serve-sglang-mllm-stash"
 else
-  export SERVE_SGLANG_STASH_DIR="/tmp/serve-sglang-ocr-stash"
+  export SERVE_SGLANG_STASH_DIR="/tmp/serve-sglang-mllm-stash"
 fi
 mkdir -p "$SERVE_SGLANG_STASH_DIR"
 echo "[serve] stash dir: $SERVE_SGLANG_STASH_DIR"

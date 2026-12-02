@@ -1,5 +1,7 @@
 # Run Book: ocr-transformers
 
+For A100 precision settings and measured kernel limits, see the [CUDA precision runbook](../precision-a100.md).
+
 This deployment serves DeepSeek-OCR-2 with transformers 5.22.1. One process
 serves the full-vocabulary log-probability surface on one port, one request
 at a time. The checkpoint loads through the native DeepseekOCR2 architecture

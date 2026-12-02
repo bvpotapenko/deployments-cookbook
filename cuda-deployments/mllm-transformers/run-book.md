@@ -1,5 +1,7 @@
 # Run Book: mllm-transformers
 
+For A100 precision settings and measured kernel limits, see the [CUDA precision runbook](../precision-a100.md).
+
 This deployment serves Qwen/Qwen3.8-27B with transformers 5.22.1. The model
 runs the `qwen3_5` architecture and takes text, image and video input. One
 process holds the model in bfloat16 over both cards. The server pins every

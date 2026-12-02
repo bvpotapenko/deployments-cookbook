@@ -1,5 +1,7 @@
 # Run Book: ocr-sglang
 
+For A100 precision settings and measured kernel limits, see the [CUDA precision runbook](../precision-a100.md).
+
 This deployment serves one vision-language model with SGLang 0.5.23. One
 process serves the multimodal OpenAI chat surface and the full-vocabulary
 log-probability surface on one port. A chat request carries a text part and

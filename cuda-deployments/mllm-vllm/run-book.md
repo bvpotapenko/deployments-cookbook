@@ -1,5 +1,7 @@
 # Run Book: mllm-vllm
 
+For A100 precision settings and measured kernel limits, see the [CUDA precision runbook](../precision-a100.md).
+
 This deployment serves Qwen/Qwen3.8-27B with vLLM 0.33.0. The model runs the
 native `qwen3_5` architecture; the units are short videos. One process serves
 the full-vocabulary log-probability surface over both cards, one request at a

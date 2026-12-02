@@ -714,7 +714,7 @@ class ServingEngine:
         kwargs = {
             "model_path": model_dir,
             "device": "cuda" if is_cuda else "cpu",
-            "dtype": "auto" if is_cuda else "float32",
+            "dtype": os.environ.get("SERVE_DTYPE", "auto" if is_cuda else "float32"),
             "random_seed": 42,
             # One extend per request, so a decode's stashed rows stay aligned:
             # a chunked extend samples a token per chunk and all but the last
@@ -757,6 +757,12 @@ class ServingEngine:
             kwargs["tp_size"] = torch.cuda.device_count()
             kwargs["attention_backend"] = "triton"
             kwargs["enable_deterministic_inference"] = True
+        if value := os.environ.get("SERVE_SGLANG_MAMBA_SSM_DTYPE"):
+            kwargs["mamba_ssm_dtype"] = value
+        if os.environ.get("SERVE_SGLANG_FP32_LM_HEAD") == "1":
+            kwargs["enable_fp32_lm_head"] = True
+        if os.environ.get("SERVE_SGLANG_TRITON_ATTN_REDUCE_FP32") == "1":
+            kwargs["triton_attention_reduce_in_fp32"] = True
         print(f"[serve] engine args: {kwargs}", flush=True)
         self.engine = Engine(**kwargs)
 

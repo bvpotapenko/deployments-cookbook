@@ -841,6 +841,12 @@ def _openai_args(model: str, device: str, port: int, model_id: str, here: str) -
     dtype_override = os.environ.get("SERVE_VLLM_DTYPE", "")
     if dtype_override:
         args.dtype = dtype_override
+    if value := os.environ.get("SERVE_VLLM_MAMBA_CACHE_DTYPE"):
+        args.mamba_cache_dtype = value
+    if value := os.environ.get("SERVE_VLLM_MAMBA_SSM_CACHE_DTYPE"):
+        args.mamba_ssm_cache_dtype = value
+    if value := os.environ.get("SERVE_VLLM_HEAD_DTYPE"):
+        args.hf_overrides = {**(args.hf_overrides or {}), "head_dtype": value}
     if os.environ.get("SERVE_VLLM_COMPILATION", "").lower() == "eager":
         args.enforce_eager = True
     if device == "cuda":
@@ -970,6 +976,13 @@ def main() -> int:
             # same source its logits width uses - and answers 0 when the
             # field is missing; a 0 would fail much later, in confusing
             # ways, so it fails here instead.
+            cache_config = engine.vllm_config.cache_config
+            print(
+                f"[precision] model={model_config.dtype} head={model_config.head_dtype} "
+                f"mamba_cache={cache_config.mamba_cache_dtype} "
+                f"mamba_ssm_cache={cache_config.mamba_ssm_cache_dtype} "
+                f"kv_cache={cache_config.cache_dtype}", flush=True,
+            )
             vocab_size = model_config.get_vocab_size()
             if vocab_size <= 0:
                 raise RuntimeError("the engine resolved a vocab size of 0")

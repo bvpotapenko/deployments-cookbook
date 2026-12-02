@@ -73,7 +73,7 @@ import sys
 # alone. The deterministic default matches serve.sh's own choice.
 STASH_DIR = (
     os.environ.get("SERVE_SGLANG_STASH_DIR")
-    or ("/scratch/serve-sglang-stash" if os.path.isdir("/scratch") else "/tmp/serve-sglang-stash")
+    or ("/scratch/serve-sglang-mllm-stash" if os.path.isdir("/scratch") else "/tmp/serve-sglang-mllm-stash")
 )
 CAPTURE_MODE = bool(STASH_DIR)
 

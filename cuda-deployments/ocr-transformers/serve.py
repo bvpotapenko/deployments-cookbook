@@ -56,6 +56,7 @@ holds a whole distribution in host memory."""
 from __future__ import annotations
 
 import argparse
+import os
 import base64
 import binascii
 import io
@@ -181,7 +182,8 @@ def main():
     args = parser.parse_args()
 
     device = args.device
-    dtype = torch.bfloat16 if device.startswith("cuda") else torch.float32
+    default_dtype = "bfloat16" if device.startswith("cuda") else "float32"
+    dtype = {"float32": torch.float32, "bfloat16": torch.bfloat16}[os.environ.get("SERVE_DTYPE", default_dtype)]
     attention = "sdpa" if device.startswith("cuda") else "eager"
 
     if not (Path(args.model) / "config.json").is_file():

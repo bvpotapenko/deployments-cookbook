@@ -1,5 +1,7 @@
 # Run Book: ocr-vllm
 
+For A100 precision settings and measured kernel limits, see the [CUDA precision runbook](../precision-a100.md).
+
 This deployment serves DeepSeek-OCR-2 with vLLM 0.33.0. One process serves the
 OpenAI chat surface and the full-vocabulary log-probability surface on one
 port. The full-vocabulary tap is version-pinned, so the server refuses to
