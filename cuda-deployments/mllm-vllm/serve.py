@@ -953,6 +953,9 @@ def _placed_devices(device: str, parallel_config) -> str:
 
 
 def main() -> int:
+    from vllm.model_executor.layers.mamba.mamba_utils import MambaStateDtypeCalculator
+    from vllm.utils.torch_utils import get_kv_cache_torch_dtype
+
     global _MODEL_DIR
     parser = argparse.ArgumentParser(prog="serve.py", description=__doc__)
     parser.add_argument("--port", type=int, required=True)
@@ -977,6 +980,21 @@ def main() -> int:
             # field is missing; a 0 would fail much later, in confusing
             # ways, so it fails here instead.
             cache_config = engine.vllm_config.cache_config
+            model_dtype = str(model_config.dtype).removeprefix("torch.")
+            head_dtype = str(model_config.head_dtype).removeprefix("torch.")
+            conv_dtype, state_dtype = MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+                model_config.dtype, cache_config.mamba_cache_dtype, cache_config.mamba_ssm_cache_dtype,
+            )
+            kv_dtype = get_kv_cache_torch_dtype(cache_config.cache_dtype, model_config.dtype)
+            # Qwen's BF16 serving default already uses an FP32 temporal state.
+            checkpoint_ssm = getattr(model_config.hf_text_config, "mamba_ssm_dtype", None) or model_dtype
+            default_state = model_dtype if model_dtype == "float32" else checkpoint_ssm
+            profile = "full-fp32" if model_dtype == "float32" else model_dtype
+            if (
+                head_dtype != model_dtype or conv_dtype != model_config.dtype or kv_dtype != model_config.dtype
+                or str(state_dtype).removeprefix("torch.") != default_state
+            ):
+                profile = "mixed-bf16" if model_dtype == "bfloat16" else "mixed"
             print(
                 f"[precision] model={model_config.dtype} head={model_config.head_dtype} "
                 f"mamba_cache={cache_config.mamba_cache_dtype} "
@@ -992,9 +1010,29 @@ def main() -> int:
                 "model_revision": model_revision,
                 "tokenizer_id": model_id,
                 "engine": f"vllm {vllm.__version__}",
-                "dtype": str(model_config.dtype).removeprefix("torch."),
+                "dtype": model_dtype,
                 "device": _placed_devices(cli.device, engine.vllm_config.parallel_config),
                 "vocab_size": vocab_size,
+                "precision": {
+                    "profile": profile,
+                    "components": {
+                        "weights": model_dtype,
+                        "lm_head": head_dtype,
+                        "mamba_cache": str(conv_dtype).removeprefix("torch."),
+                        "mamba_state": str(state_dtype).removeprefix("torch."),
+                        "kv_cache": str(kv_dtype).removeprefix("torch."),
+                        "log_probs": "float32",
+                    },
+                    "controls": {
+                        key: os.environ[key]
+                        for key in (
+                            "SERVE_VLLM_DTYPE", "SERVE_VLLM_HEAD_DTYPE",
+                            "SERVE_VLLM_MAMBA_CACHE_DTYPE", "SERVE_VLLM_MAMBA_SSM_CACHE_DTYPE",
+                            "NVIDIA_TF32_OVERRIDE", "TRITON_F32_DEFAULT",
+                        )
+                        if key in os.environ
+                    },
+                },
                 "torch_version": torch.__version__,
                 "plugin_version": "",
                 "driver_version": _nvidia_driver(),

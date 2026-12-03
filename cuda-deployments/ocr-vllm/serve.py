@@ -692,6 +692,8 @@ def _placed_devices(device: str, parallel_config) -> str:
 
 
 def main() -> int:
+    from vllm.utils.torch_utils import get_kv_cache_torch_dtype
+
     global _MODEL_DIR
     parser = argparse.ArgumentParser(prog="serve.py", description=__doc__)
     parser.add_argument("--port", type=int, required=True)
@@ -711,15 +713,35 @@ def main() -> int:
             image_token_id = _tokenizer().convert_tokens_to_ids(IMAGE_TAG)
             if not isinstance(image_token_id, int) or image_token_id < 0:
                 sys.exit(f"the tokenizer has no {IMAGE_TAG!r} token; cannot build prompts")
+            dtype_name = str(model_config.dtype).removeprefix("torch.")
+            head_dtype = model_config.head_dtype
+            kv_dtype = get_kv_cache_torch_dtype(engine.vllm_config.cache_config.cache_dtype, model_config.dtype)
+            profile = "full-fp32" if dtype_name == "float32" else dtype_name
+            if head_dtype != model_config.dtype or kv_dtype != model_config.dtype:
+                profile = "mixed-bf16" if dtype_name == "bfloat16" else "mixed"
             info = {
                 "contract_version": CONTRACT_VERSION,
                 "model_id": model_id,
                 "model_revision": model_revision,
                 "tokenizer_id": model_id,
                 "engine": f"vllm {vllm.__version__}",
-                "dtype": str(model_config.dtype).removeprefix("torch."),
+                "dtype": dtype_name,
                 "device": _placed_devices(cli.device, engine.vllm_config.parallel_config),
                 "vocab_size": int(model_config.hf_config.vocab_size),
+                "precision": {
+                    "profile": profile,
+                    "components": {
+                        "weights": dtype_name,
+                        "lm_head": str(head_dtype).removeprefix("torch."),
+                        "kv_cache": str(kv_dtype).removeprefix("torch."),
+                        "log_probs": "float32",
+                    },
+                    "controls": {
+                        key: os.environ[key]
+                        for key in ("SERVE_VLLM_DTYPE", "NVIDIA_TF32_OVERRIDE", "TRITON_F32_DEFAULT")
+                        if key in os.environ
+                    },
+                },
                 "torch_version": torch.__version__,
                 "plugin_version": "",
                 "driver_version": _nvidia_driver(),

@@ -467,17 +467,40 @@ def _placed_devices(config) -> str:
 
 
 def _server_info(policy: Policy, model_dir: str) -> dict:
+    from vllm.utils.torch_utils import get_kv_cache_torch_dtype
+
     model_id, model_revision = _resolve_identity(model_dir)
     config = policy.engine.vllm_config
+    model_config = config.model_config
+    dtype_name = str(model_config.dtype).removeprefix("torch.")
+    head_dtype = model_config.head_dtype
+    kv_dtype = get_kv_cache_torch_dtype(config.cache_config.cache_dtype, model_config.dtype)
+    profile = "full-fp32" if dtype_name == "float32" else dtype_name
+    if head_dtype != model_config.dtype or kv_dtype != model_config.dtype:
+        profile = "mixed-bf16" if dtype_name == "bfloat16" else "mixed"
     return {
         "contract_version": CONTRACT_VERSION,
         "model_id": model_id,
         "model_revision": model_revision,
         "tokenizer_id": model_id,
         "engine": f"vllm {vllm.__version__}",
-        "dtype": str(config.model_config.dtype).removeprefix("torch."),
+        "dtype": dtype_name,
         "device": _placed_devices(config),
         "vocab_size": policy.vocab_size,
+        "precision": {
+            "profile": profile,
+            "components": {
+                "weights": dtype_name,
+                "lm_head": str(head_dtype).removeprefix("torch."),
+                "kv_cache": str(kv_dtype).removeprefix("torch."),
+                "log_probs": "float32",
+            },
+            "controls": {
+                key: os.environ[key]
+                for key in ("SERVE_VLLM_DTYPE", "NVIDIA_TF32_OVERRIDE", "TRITON_F32_DEFAULT")
+                if key in os.environ
+            },
+        },
         "unnorm_key": UNNORM_KEY,
         "torch_version": torch.__version__,
         "plugin_version": "",

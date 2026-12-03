@@ -203,15 +203,34 @@ def main():
 
     vocab_size = int(cfg.text_config.vocab_size)
     parameter = next(model.parameters())
+    dtype_name = str(parameter.dtype).removeprefix("torch.")
     info = {
         "contract_version": 1,
         "model_id": snapshot_identity(args.model)[0] or Path(args.model).name,
         "model_dir": str(Path(args.model)),
         "model_revision": report["revision"] or "",
         "engine": f"transformers {metadata.version('transformers')}",
-        "dtype": str(parameter.dtype).removeprefix("torch."),
+        "dtype": dtype_name,
         "device": str(parameter.device),
         "vocab_size": vocab_size,
+        "precision": {
+            "profile": "full-fp32" if dtype_name == "float32" else dtype_name,
+            "components": {
+                "weights": dtype_name,
+                "vision": dtype_name,
+                "lm_head": dtype_name,
+                "log_probs": "float32",
+            },
+            "controls": {
+                "torch_cuda_matmul_allow_tf32": str(torch.backends.cuda.matmul.allow_tf32).lower(),
+                "torch_cudnn_allow_tf32": str(torch.backends.cudnn.allow_tf32).lower(),
+                **{
+                    key: os.environ[key]
+                    for key in ("SERVE_DTYPE", "NVIDIA_TF32_OVERRIDE", "TRITON_F32_DEFAULT")
+                    if key in os.environ
+                },
+            },
+        },
         "torch_version": torch.__version__,
         "plugin_version": "",
         "driver_version": nvidia_driver(),
