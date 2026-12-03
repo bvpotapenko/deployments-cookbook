@@ -759,6 +759,28 @@ def _nvidia_driver() -> str:
 
 
 def _engine_info(engine) -> dict:
+    from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
+
+    args = engine.engine.server_args
+    config = engine.engine.tokenizer_manager.model_config
+    dtype = engine.dtype_name
+    fp32_head = args.enable_fp32_lm_head or getattr(config.hf_text_config, "enable_lm_head_fp32", False)
+    fp32_output = fp32_head or getattr(config.hf_text_config, "enable_lm_head_output_fp32", False)
+    components = {
+        "weights": dtype,
+        "lm_head": "float32" if fp32_output else dtype,
+        "log_probs": "float32",
+    }
+    # Quantized auto needs the scheduler's model to resolve. The API process has only its config.
+    if args.kv_cache_dtype != "auto" or config.quantization is None:
+        _, kv_dtype = configure_kv_cache_dtype(
+            server_args_kv_cache_dtype=args.kv_cache_dtype, model=None, model_dtype=config.dtype,
+            is_draft_worker=False, is_dflash=False, speculative_draft_attention_backend="",
+        )
+        components["kv_cache"] = str(kv_dtype).removeprefix("torch.")
+    profile = "full-fp32" if dtype == "float32" else dtype
+    if components["lm_head"] != dtype or components.get("kv_cache", dtype) != dtype:
+        profile = "mixed-bf16" if dtype == "bfloat16" else "mixed"
     return {
         "contract_version": CONTRACT_VERSION,
         "model_id": engine.model_id,
@@ -768,6 +790,27 @@ def _engine_info(engine) -> dict:
         "dtype": engine.dtype_name,
         "device": engine.device,
         "vocab_size": engine.vocab_size,
+        "precision": {
+            "profile": profile,
+            "components": components,
+            "controls": {
+                "attention_backend": str(args.attention_backend),
+                "enable_fp32_lm_head": str(args.enable_fp32_lm_head).lower(),
+                "triton_attention_reduce_in_fp32": str(args.triton_attention_reduce_in_fp32).lower(),
+                "kv_cache_dtype": args.kv_cache_dtype,
+                "enable_tf32_matmul": (
+                    "auto" if args.enable_tf32_matmul is None else str(args.enable_tf32_matmul).lower()
+                ),
+                **{
+                    key: os.environ[key]
+                    for key in (
+                        "SERVE_DTYPE", "SGLANG_RETURN_ORIGINAL_LOGPROB",
+                        "NVIDIA_TF32_OVERRIDE", "TRITON_F32_DEFAULT",
+                    )
+                    if key in os.environ
+                },
+            },
+        },
         "torch_version": engine.torch_version,
         "plugin_version": "",
         "driver_version": _nvidia_driver(),

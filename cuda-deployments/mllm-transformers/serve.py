@@ -139,14 +139,36 @@ def main() -> int:
     devices = sorted({str(parameter.device) for parameter in model.parameters()})
 
     model_id, model_revision = snapshot_identity(checkpoint)
+    dtype_name = str(next(model.parameters()).dtype).removeprefix("torch.")
+    parameter_dtypes = sorted({str(p.dtype) for p in model.parameters() if p.is_floating_point()})
+    weight_dtypes = [name.removeprefix("torch.") for name in parameter_dtypes]
+    profile = "mixed" if len(weight_dtypes) > 1 else dtype_name
+    if weight_dtypes == ["float32"]:
+        profile = "full-fp32"
     info = {
         "contract_version": CONTRACT_VERSION,
         "model_id": model_id,
         "model_revision": model_revision,
         "tokenizer_id": str(checkpoint),
         "engine": f"transformers {transformers.__version__}",
-        "dtype": str(next(model.parameters()).dtype).removeprefix("torch."),
-        "floating_parameter_dtypes": sorted({str(p.dtype) for p in model.parameters() if p.is_floating_point()}),
+        "dtype": dtype_name,
+        "floating_parameter_dtypes": parameter_dtypes,
+        "precision": {
+            "profile": profile,
+            "components": {
+                "weights": ", ".join(weight_dtypes),
+                "log_probs": "float32",
+            },
+            "controls": {
+                "torch_cuda_matmul_allow_tf32": str(torch.backends.cuda.matmul.allow_tf32).lower(),
+                "torch_cudnn_allow_tf32": str(torch.backends.cudnn.allow_tf32).lower(),
+                **{
+                    key: os.environ[key]
+                    for key in ("SERVE_DTYPE", "NVIDIA_TF32_OVERRIDE", "TRITON_F32_DEFAULT")
+                    if key in os.environ
+                },
+            },
+        },
         "device": "+".join(str(d) for d in devices),
         "vocab_size": vocab_size,
         "torch_version": torch.__version__,

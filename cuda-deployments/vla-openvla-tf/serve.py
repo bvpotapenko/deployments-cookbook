@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import time
 from datetime import datetime, timezone
@@ -178,14 +179,33 @@ def main() -> None:
     policy(Image.new("RGB", (224, 224)), "warm up")
 
     model_id, revision = identity(args.model)
+    dtype_name = str(policy.dtype).removeprefix("torch.")
     info = {
         "contract_version": 1,
         "model_id": model_id,
         "model_revision": revision,
         "engine": f"transformers {metadata.version('transformers')}",
-        "dtype": str(policy.dtype).removeprefix("torch."),
+        "dtype": dtype_name,
         "device": str(next(policy.model.parameters()).device),
         "vocab_size": policy.model.language_model.config.vocab_size,
+        "precision": {
+            "profile": "full-fp32" if dtype_name == "float32" else dtype_name,
+            "components": {
+                "weights": dtype_name,
+                "vision": dtype_name,
+                "lm_head": dtype_name,
+                "log_probs": "float32",
+            },
+            "controls": {
+                "torch_cuda_matmul_allow_tf32": str(torch.backends.cuda.matmul.allow_tf32).lower(),
+                "torch_cudnn_allow_tf32": str(torch.backends.cudnn.allow_tf32).lower(),
+                **{
+                    key: os.environ[key]
+                    for key in ("SERVE_DTYPE", "NVIDIA_TF32_OVERRIDE", "TRITON_F32_DEFAULT")
+                    if key in os.environ
+                },
+            },
+        },
         "torch_version": torch.__version__,
         "plugin_version": "",
         "driver_version": nvidia_driver(),
