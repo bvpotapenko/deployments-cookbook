@@ -224,12 +224,12 @@ async def main():
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--device", required=True)
-    args = parser.parse_args()
 
+    args = parser.parse_args()
     device = args.device
+        
     if device.startswith("npu"):
         import torch_npu  # noqa: F401  registers the npu backend; must precede tensor creation
-
         dtype = torch.bfloat16
         attention = os.environ.get("SERVE_ATTN", "eager")
     else:
@@ -239,14 +239,27 @@ async def main():
 
     weights, name = resolve_weights(args.model)
     model_id, model_revision = snapshot_identity(weights, name)
-    tokenizer = AutoTokenizer.from_pretrained(weights, trust_remote_code=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        weights,
-        torch_dtype=dtype,
-        trust_remote_code=True,
-        attn_implementation=attention,
-    )
-    model = model.to(device).eval()
+
+    candidate = Path(__file__).resolve().parent / "candidate"
+    if candidate.exists():
+        from loader import load_model
+        model, tokenizer = load_model(
+                submission_dir=candidate,
+                weights=weights,
+                device=device,
+                dtype=dtype,
+                attention=attention,
+            )
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(weights, trust_remote_code=True)
+        model = AutoModelForCausalLM.from_pretrained(
+            weights,
+            torch_dtype=dtype,
+            trust_remote_code=True,
+            attn_implementation=attention,
+        )
+        model = model.to(device).eval()
+
     vocab_size = int(model.config.vocab_size)
     pad_token_id = tokenizer.pad_token_id
     if pad_token_id is None:
