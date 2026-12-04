@@ -43,6 +43,9 @@ fi
 # home (a cache with hub/) points HF_HOME at itself; a plain checkpoint gets a
 # writable scratch home so nothing tries to write into the read-only mount.
 DOCKER_ARGS=(--rm --privileged --network host --ulimit nofile=65536:65536)
+if [[ -n "${SERVE_DTYPE:-}" ]]; then
+  DOCKER_ARGS+=(-e SERVE_DTYPE)
+fi
 DOCKER_ARGS+=(-v "${MODEL}:${MODEL}:ro")
 if [[ -d "$MODEL/hub" ]]; then
   DOCKER_ARGS+=(-e "HF_HOME=${MODEL}" -e HF_HUB_OFFLINE=1)
