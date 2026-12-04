@@ -499,7 +499,7 @@ def _openai_args(model: str, device: str, port: int, model_id: str) -> argparse.
     # 0.6B model that is still ~9GB of KV cache per rank. SERVE_VLLM_GPU_MEM
     # overrides for models whose KV cache actually needs more.
     args.gpu_memory_utilization = float(os.environ.get("SERVE_VLLM_GPU_MEM", "0.35"))
-    dtype_override = os.environ.get("SERVE_VLLM_DTYPE", "")
+    dtype_override = os.environ.get("SERVE_DTYPE") or os.environ.get("SERVE_VLLM_DTYPE")
     if dtype_override:
         args.dtype = dtype_override
     # The default is vLLM's own compilation (piecewise torch.compile with CUDA

@@ -446,7 +446,11 @@ class ServingEngine:
             # "auto" maps a float32 checkpoint to float16, not bfloat16; a
             # reference that ran bfloat16 then compares across a dtype the
             # capture never chose. SERVE_SGLANG_DTYPE pins it, per model row.
-            "dtype": os.environ.get("SERVE_SGLANG_DTYPE") or ("auto" if is_cuda else "float32"),
+            "dtype": (
+                os.environ.get("SERVE_DTYPE")
+                or os.environ.get("SERVE_SGLANG_DTYPE")
+                or ("auto" if is_cuda else "float32")
+            ),
             "random_seed": 42,
             # One extend per request, so a decode's stashed rows stay aligned:
             # a chunked extend samples a token per chunk and all but the last

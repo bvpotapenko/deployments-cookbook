@@ -262,7 +262,8 @@ def main():
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard_files, hard_files))
 
     device = args.device
-    dtype = torch.bfloat16 if device.startswith("cuda") else torch.float32
+    default_dtype = torch.bfloat16 if device.startswith("cuda") else torch.float32
+    dtype = getattr(torch, os.environ.get("SERVE_DTYPE") or default_dtype)
     attention = "sdpa" if device.startswith("cuda") else "eager"
     spread = {"device_map": "auto"} if device.startswith("cuda") else {}
 
