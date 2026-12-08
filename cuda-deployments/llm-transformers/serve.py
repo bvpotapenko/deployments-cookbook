@@ -52,17 +52,18 @@ class StreamReply:
     """
 
     def __init__(self, streamer, future, model: str, prompt_tokens: int,
-                 max_tokens: int, chat: bool):
+                 max_tokens: int, chat: bool, include_usage: bool):
         self.streamer = streamer
         self.future = future
         self.model = model
         self.prompt_tokens = prompt_tokens
         self.max_tokens = max_tokens
         self.chat = chat
+        self.include_usage = include_usage
         self.id = f"chatcmpl-{uuid4().hex}" if chat else f"cmpl-{uuid4().hex}"
         self.created = int(datetime.now(timezone.utc).timestamp())
 
-    def chunk(self, delta: dict, finish_reason: str | None) -> bytes:
+    def chunk(self, delta: dict, finish_reason: str | None, usage: dict | None = None) -> bytes:
         # A completion carries its text on the choice, as the non-streaming reply does.
         content = {"delta": delta} if self.chat else {"text": delta.get("text", "")}
         choice: dict = {"index": 0, **content, "finish_reason": finish_reason}
@@ -73,7 +74,19 @@ class StreamReply:
             "model": self.model,
             "choices": [choice],
         }
+        if self.include_usage:
+            payload["usage"] = usage
+            if usage is not None:
+                payload["choices"] = []
         return f"data: {json.dumps(payload)}\n\n".encode(UTF8)
+
+
+def token_usage(prompt_tokens: int, completion_tokens: int) -> dict:
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+    }
 
 
 async def write_stream(reply: StreamReply, writer) -> None:
@@ -119,6 +132,8 @@ async def write_stream(reply: StreamReply, writer) -> None:
         generated, _ = await asyncio.wrap_future(reply.future)
         finish = "length" if len(generated) >= reply.max_tokens else "stop"
         await send(reply.chunk({}, finish))
+        if reply.include_usage:
+            await send(reply.chunk({}, None, token_usage(reply.prompt_tokens, len(generated))))
         await send(b"data: [DONE]\n\n")
     except (ConnectionError, asyncio.TimeoutError):
         return
@@ -451,7 +466,8 @@ def main():
                 min_new_tokens,
             )
             return StreamReply(
-                streamer, future, model_id, len(prompt_ids), max_tokens, chat
+                streamer, future, model_id, len(prompt_ids), max_tokens, chat,
+                include_usage=(body.get("stream_options") or {}).get("include_usage", False),
             )
         generated, _ = generate_ids(
             prompt_ids, max_tokens,
@@ -473,11 +489,7 @@ def main():
             "created": int(datetime.now(timezone.utc).timestamp()),
             "model": model_id,
             "choices": [choice],
-            "usage": {
-                "prompt_tokens": len(prompt_ids),
-                "completion_tokens": len(generated),
-                "total_tokens": len(prompt_ids) + len(generated),
-            },
+            "usage": token_usage(len(prompt_ids), len(generated)),
         }
 
     @route(INFO)

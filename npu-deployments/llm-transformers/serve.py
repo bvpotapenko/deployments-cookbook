@@ -45,16 +45,19 @@ ROUTES: dict = {}
 class StreamReply:
     """An OpenAI-shaped completion whose text arrives as server-sent events."""
 
-    def __init__(self, streamer, future, model: str, max_tokens: int, chat: bool):
+    def __init__(self, streamer, future, model: str, prompt_tokens: int,
+                 max_tokens: int, chat: bool, include_usage: bool):
         self.streamer = streamer
         self.future = future
+        self.prompt_tokens = prompt_tokens
         self.model = model
         self.max_tokens = max_tokens
         self.chat = chat
+        self.include_usage = include_usage
         self.id = f"chatcmpl-{uuid4().hex}" if chat else f"cmpl-{uuid4().hex}"
         self.created = int(datetime.now(timezone.utc).timestamp())
 
-    def chunk(self, delta: dict, finish_reason: str | None) -> bytes:
+    def chunk(self, delta: dict, finish_reason: str | None, usage: dict | None = None) -> bytes:
         content = {"delta": delta} if self.chat else {"text": delta.get("text", "")}
         payload = {
             "id": self.id,
@@ -63,7 +66,19 @@ class StreamReply:
             "model": self.model,
             "choices": [{"index": 0, **content, "finish_reason": finish_reason}],
         }
+        if self.include_usage:
+            payload["usage"] = usage
+            if usage is not None:
+                payload["choices"] = []
         return f"data: {json.dumps(payload)}\n\n".encode(UTF8)
+
+
+def token_usage(prompt_tokens: int, completion_tokens: int) -> dict:
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+    }
 
 
 async def write_stream(reply: StreamReply, writer) -> None:
@@ -107,6 +122,8 @@ async def write_stream(reply: StreamReply, writer) -> None:
         generated, _ = await asyncio.wrap_future(reply.future)
         finish = "length" if len(generated) >= reply.max_tokens else "stop"
         await send(reply.chunk({}, finish))
+        if reply.include_usage:
+            await send(reply.chunk({}, None, token_usage(reply.prompt_tokens, len(generated))))
         await send(b"data: [DONE]\n\n")
     except (ConnectionError, asyncio.CancelledError):
         return
@@ -282,6 +299,7 @@ async def main():
         max_new_tokens: int,
         seed: int,
         sampling: dict,
+        min_new_tokens: int,
         want_logits: bool = True,
         streamer: TextIteratorStreamer | None = None,
     ):
@@ -301,7 +319,7 @@ async def main():
                     top_p=sampling["top_p"],
                     min_p=sampling["min_p"],
                     repetition_penalty=sampling["repetition_penalty"],
-                    min_new_tokens=max_new_tokens,
+                    min_new_tokens=min_new_tokens,
                     max_new_tokens=max_new_tokens,
                     pad_token_id=pad_token_id,
                     use_cache=True,
@@ -331,7 +349,7 @@ async def main():
             return int(rows.shape[0])
 
     def decode(prompt_ids: list[int], max_new_tokens: int, seed: int, sampling: dict):
-        generated, logits = generate_ids(prompt_ids, max_new_tokens, seed, sampling)
+        generated, logits = generate_ids(prompt_ids, max_new_tokens, seed, sampling, min_new_tokens=max_new_tokens)
         rows = log_softmax(logits, vocab_size)
         consumed = [*prompt_ids, *generated]
         text = tokenizer.decode(generated, skip_special_tokens=True)
@@ -404,6 +422,7 @@ async def main():
             sampling_fields["temperature"] = sampling_fields["temperature"] or 1.0
         sampling = resolve_sampling(sampling_fields)
 
+        min_new_tokens = int(body.get("min_tokens") or 0)
         if body.get("stream") and chat:
             streamer = TextIteratorStreamer(
                 tokenizer, skip_prompt=True, skip_special_tokens=True
@@ -415,13 +434,18 @@ async def main():
                 max_tokens,
                 int(body.get("seed") or DEFAULT_SEED),
                 sampling,
+                min_new_tokens,
             )
-            return StreamReply(streamer, future, model_id, max_tokens, chat=True)
+            return StreamReply(
+                streamer, future, model_id, len(prompt_ids), max_tokens, chat=True,
+                include_usage=(body.get("stream_options") or {}).get("include_usage", False),
+            )
         generated, _ = generate_ids(
             prompt_ids,
             max_tokens,
             int(body.get("seed") or DEFAULT_SEED),
             sampling,
+            min_new_tokens,
             want_logits=False,
         )
         text = tokenizer.decode(generated, skip_special_tokens=True)
@@ -439,11 +463,7 @@ async def main():
             "created": int(datetime.now(timezone.utc).timestamp()),
             "model": model_id,
             "choices": [choice],
-            "usage": {
-                "prompt_tokens": len(prompt_ids),
-                "completion_tokens": len(generated),
-                "total_tokens": len(prompt_ids) + len(generated),
-            },
+            "usage": token_usage(len(prompt_ids), len(generated)),
         }
 
     @route(INFO)
