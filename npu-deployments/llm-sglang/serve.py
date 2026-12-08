@@ -281,8 +281,13 @@ def _finish_reason(done: dict, max_tokens: int) -> str:
 
 
 def _usage(prompt_tokens: int, done: dict) -> dict:
-    meta = done.get("meta_info", {}) if isinstance(done, dict) else {}
-    completion = int(meta.get("completion_tokens", 0) or 0)
+    meta = done.get("meta_info", {})
+    reason = meta.get("finish_reason")
+    if not isinstance(reason, dict) or reason.get("type") not in ("stop", "length"):
+        raise ScoreFailure(f"generation did not finish successfully: {reason!r}")
+    completion = meta.get("completion_tokens")
+    if type(completion) is not int or completion < 0:
+        raise ScoreFailure("engine did not report a valid completion_tokens count")
     return {
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion,
@@ -307,7 +312,10 @@ async def _completions(engine, body: dict, _lock: asyncio.Lock) -> dict:
         input_ids = engine.encode_prompt(str(prompt))
 
     if body.get("stream"):
-        return SseResponse(engine, engine.model_id, input_ids, params, max_tokens)
+        return SseResponse(
+            engine, engine.model_id, input_ids, params, max_tokens,
+            include_usage=(body.get("stream_options") or {}).get("include_usage", False),
+        )
     done = await engine.async_generate(input_ids=input_ids, sampling_params=params)
     return {
         "id": f"cmpl-{os.urandom(12).hex()}",
@@ -331,7 +339,10 @@ async def _chat_completions(engine, body: dict, _lock: asyncio.Lock) -> dict:
     prompt_ids = engine.apply_chat_template(messages)
     params, max_tokens = _openai_sampling(body)
     if body.get("stream"):
-        return SseResponse(engine, engine.model_id, prompt_ids, params, max_tokens)
+        return SseResponse(
+            engine, engine.model_id, prompt_ids, params, max_tokens,
+            include_usage=(body.get("stream_options") or {}).get("include_usage", False),
+        )
     done = await engine.async_generate(input_ids=prompt_ids, sampling_params=params)
     return {
         "id": f"chatcmpl-{os.urandom(12).hex()}",
@@ -357,10 +368,12 @@ class SseResponse:
     """One generation rendered as a stream of OpenAI-shaped SSE chunks.
 
     Each engine update carries the text so far; the delta is what this chunk
-    adds. The final chunk carries the finish reason, then `[DONE]`.
+    adds. The finish reason precedes optional token usage and `[DONE]`.
     """
 
-    def __init__(self, engine, model: str, input_ids: list[int], params: dict, max_tokens: int):
+    def __init__(self, engine, model: str, input_ids: list[int], params: dict, max_tokens: int,
+                 include_usage: bool):
+        self.include_usage = include_usage
         self.engine = engine
         self.model = model
         self.input_ids = input_ids
@@ -369,7 +382,7 @@ class SseResponse:
         self.id = f"chatcmpl-{os.urandom(12).hex()}"
         self.created = int(time.time())
 
-    def _chunk(self, delta: dict | None, finish_reason: str | None) -> bytes:
+    def _chunk(self, delta: dict, finish_reason: str | None, usage: dict | None = None) -> bytes:
         choice: dict = {"index": 0, "delta": delta or {}, "finish_reason": finish_reason}
         payload = {
             "id": self.id,
@@ -378,6 +391,10 @@ class SseResponse:
             "model": self.model,
             "choices": [choice],
         }
+        if self.include_usage:
+            payload["usage"] = usage
+            if usage is not None:
+                payload["choices"] = []
         return _sse_chunk(payload)
 
     async def run(self, write) -> None:
@@ -395,8 +412,11 @@ class SseResponse:
             if len(text) > previous:
                 await write(self._chunk({"content": text[previous:]}, None))
                 previous = len(text)
+        usage = _usage(len(self.input_ids), done) if self.include_usage else None
         finish = _finish_reason(done, self.max_tokens)
         await write(self._chunk({}, finish))
+        if usage is not None:
+            await write(self._chunk({}, None, usage))
         await write(b"data: [DONE]\n\n")
 
 
