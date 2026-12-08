@@ -47,13 +47,8 @@ ROUTES: dict = {}
 
 
 class StreamReply:
-    """A completion answered as an SSE stream of OpenAI-shaped chunks.
-
-    The route submits the generation to the single model thread and returns
-    this marker; the streamer yields text as tokens arrive, and a pump
-    thread bridges the blocking iterator into the event loop's queue. The
-    serialized model thread is the deployment's own serving reality: one
-    generation at a time, whatever many connections are held open.
+    """
+    A completion answered as an SSE stream of OpenAI-shaped chunks.
     """
 
     def __init__(self, streamer, future, model: str, prompt_tokens: int,
@@ -206,14 +201,9 @@ SAMPLING_FIELDS = ("temperature", "top_p", "top_k", "min_p", "repetition_penalty
 WRITE_CHUNK = 64  # rows of log-softmax per streaming write
 
 
-def resolve_sampling(body: dict) -> dict:
-    """The request's sampling object in generate() terms, every field applied
-    exactly as given. Prefill carries the object too and samples nothing, so
-    only the decode path resolves it; a field this engine cannot apply is an
-    error naming it, never a silently ignored value. Missing fields fall back
-    to their neutral values, so a bare request still serves.
+def resolve_sampling(sampling: dict) -> dict:
+    """The request's sampling object in generate() terms, every field applied exactly as given.
     """
-    sampling = body.get("sampling") or {}
     unsupported = sorted(set(sampling) - set(SAMPLING_FIELDS))
     if unsupported:
         raise ValueError("unsupported sampling field(s): " + ", ".join(unsupported))
@@ -234,11 +224,6 @@ def resolve_sampling(body: dict) -> dict:
 
 def write_log_probs(logits: torch.Tensor, out_dir: Path, n_rows: int, vocab_size: int) -> None:
     """Stream the log-softmax rows into log_probs.npy at its final shape.
-
-    The log-softmax is per row, so chunking the computation changes nothing
-    about the values; open_memmap opens the file at the final shape and fills
-    it chunk by chunk, so a long prefill's distribution never sits whole in
-    host memory.
     """
     array = np.lib.format.open_memmap(
         out_dir / "log_probs.npy", mode="w+", dtype=np.float32, shape=(n_rows, vocab_size)
@@ -339,10 +324,7 @@ def main():
         prompt_ids: list[int], max_new_tokens: int, seed: int, sampling: dict,
         min_new_tokens: int, streamer: TextIteratorStreamer | None = None,
     ):
-        """Sample with the request's sampling knobs; the raw per-step logits
-        are returned before any warper touched them. The score path forces
-        exactly max_new_tokens (min_new_tokens equal to it) unless the request
-        allows EOS; the chat surface applies only what the request carried."""
+        """Sample with the request's sampling knobs"""
         ids = torch.tensor([prompt_ids], dtype=torch.long, device=device)
         set_seed(seed)
         with torch.no_grad():
@@ -367,9 +349,7 @@ def main():
         return generated, torch.cat(list(out.logits), dim=0)
 
     def generate_stream(streamer: TextIteratorStreamer, *request):
-        """A stream's job on the model thread. generate() ends its streamer only
-        when it returns, so a failure ends it here, or the pump waits forever;
-        the failure still raises into the future, for write_stream to report."""
+        """A stream's job on the model thread. The failure raises into the future, for write_stream to report."""
         try:
             return generate_ids(*request, streamer)
         except Exception:
@@ -411,7 +391,7 @@ def main():
                 prompt_ids,
                 int(body["max_new_tokens"]),
                 int(body.get("seed", DEFAULT_SEED)),
-                resolve_sampling(body),
+                resolve_sampling(body.get("sampling") or {}),
                 bool(body.get("allow_eos", False)),
             )
             n_rows = int(rows.shape[0])
@@ -450,17 +430,16 @@ def main():
         max_tokens = int(
             body.get("max_tokens") or body.get("max_completion_tokens") or DEFAULT_MAX_TOKENS
         )
-        # The request supplies temperature/top_p/top_k and the seed; generate()
-        # implements all of them (min_p too), and anything else is ignored,
-        # never a rejection. min_tokens applies only when the request carries
-        # it, like every other deployment's chat surface.
-        sampling = {
-            "temperature": float(body.get("temperature") or 1.0),
-            "top_p": float(body.get("top_p", 1.0)),
-            "top_k": int(body.get("top_k", 0)),
-            "min_p": float(body.get("min_p", 0.0)),
-            "repetition_penalty": float(body.get("repetition_penalty", 1.0)),
+        # The request supplies temperature/top_p/top_k and the seed;
+        sampling_fields = {
+            key: body[key]
+            for key in SAMPLING_FIELDS
+            if key in body and key != "presence_penalty"
         }
+        if "temperature" in sampling_fields:
+            sampling_fields["temperature"] = sampling_fields["temperature"] or 1.0
+        sampling = resolve_sampling(sampling_fields)
+
         min_new_tokens = int(body.get("min_tokens") or 0)
         if body.get("stream"):
             streamer = TextIteratorStreamer(

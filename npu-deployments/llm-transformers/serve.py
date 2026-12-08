@@ -174,14 +174,10 @@ SAMPLING_FIELDS = ("temperature", "top_p", "top_k", "min_p", "repetition_penalty
 WRITE_CHUNK = 64  # rows of log-softmax per streaming write
 
 
-def resolve_sampling(body: dict) -> dict:
+def resolve_sampling(sampling: dict) -> dict:
     """The request's sampling object in generate() terms, every field applied
-    exactly as given. Prefill carries the object too and samples nothing, so
-    only the decode path resolves it; a field this engine cannot apply is an
-    error naming it, never a silently ignored value. Missing fields fall back
-    to their neutral values, so a bare request still serves.
+    exactly as given.
     """
-    sampling = body.get("sampling") or {}
     unsupported = sorted(set(sampling) - set(SAMPLING_FIELDS))
     if unsupported:
         raise ValueError("unsupported sampling field(s): " + ", ".join(unsupported))
@@ -203,10 +199,6 @@ def resolve_sampling(body: dict) -> dict:
 def write_log_probs(logits: torch.Tensor, out_dir: Path, n_rows: int, vocab_size: int) -> None:
     """Stream the log-softmax rows into log_probs.npy at its final shape.
 
-    The log-softmax is per row, so chunking the computation changes nothing
-    about the values; open_memmap opens the file at the final shape and fills
-    it chunk by chunk, so a long prefill's distribution never sits whole in
-    host memory.
     """
     array = np.lib.format.open_memmap(
         out_dir / "log_probs.npy", mode="w+", dtype=np.float32, shape=(n_rows, vocab_size)
@@ -295,10 +287,6 @@ async def main():
     ):
         """Sample with the request's sampling knobs; the raw per-step logits
         when wanted, before any warper touched them.
-
-        The score path needs the logits; the completion paths (the speed
-        harness) do not, and collecting them costs a device-side cat over the
-        whole vocabulary per step plus a large host copy per request.
         """
         with compute:
             ids = torch.tensor([prompt_ids], dtype=torch.long, device=device)
@@ -363,7 +351,7 @@ async def main():
                 prompt_ids,
                 int(body["max_new_tokens"]),
                 int(body.get("seed", DEFAULT_SEED)),
-                resolve_sampling(body),
+                resolve_sampling(body.get("sampling") or {}),
             )
             n_rows = int(rows.shape[0])
             np.save(out_dir / "log_probs.npy", rows, allow_pickle=False)
@@ -406,12 +394,16 @@ async def main():
         max_tokens = int(
             body.get("max_tokens") or body.get("max_completion_tokens") or DEFAULT_MAX_TOKENS
         )
-        sampling = {
-            "temperature": float(body.get("temperature") or 1.0),
-            "top_p": float(body.get("top_p", 1.0)),
-            "top_k": int(body.get("top_k", 0)),
-            "min_p": float(body.get("min_p", 0.0)),
+        # Chat ignores presence_penalty. The score endpoint validates it.
+        sampling_fields = {
+            key: body[key]
+            for key in SAMPLING_FIELDS
+            if key in body and key != "presence_penalty"
         }
+        if "temperature" in sampling_fields:
+            sampling_fields["temperature"] = sampling_fields["temperature"] or 1.0
+        sampling = resolve_sampling(sampling_fields)
+
         if body.get("stream") and chat:
             streamer = TextIteratorStreamer(
                 tokenizer, skip_prompt=True, skip_special_tokens=True
