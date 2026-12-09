@@ -338,6 +338,7 @@ def main():
     def generate_ids(
         prompt_ids: list[int], max_new_tokens: int, seed: int, sampling: dict,
         min_new_tokens: int, streamer: TextIteratorStreamer | None = None,
+        *, want_logits: bool = False,
     ):
         """Sample with the request's sampling knobs"""
         ids = torch.tensor([prompt_ids], dtype=torch.long, device=device)
@@ -357,11 +358,13 @@ def main():
                 pad_token_id=pad_token_id,
                 use_cache=True,
                 return_dict_in_generate=True,
-                output_logits=True,
+                output_logits=want_logits,
                 streamer=streamer,
             )
         generated = out.sequences[0, ids.shape[1] :].tolist()
-        return generated, torch.cat(list(out.logits), dim=0)
+        if want_logits:
+            return generated, torch.cat(list(out.logits), dim=0)
+        return generated, None
 
     def generate_stream(streamer: TextIteratorStreamer, *request):
         """A stream's job on the model thread. The failure raises into the future, for write_stream to report."""
@@ -386,6 +389,7 @@ def main():
     ):
         generated, logits = generate_ids(
             prompt_ids, max_new_tokens, seed, sampling, 0 if allow_eos else max_new_tokens,
+            want_logits=True,
         )
         rows = log_softmax(logits, vocab_size)
         consumed = [*prompt_ids, *generated]
