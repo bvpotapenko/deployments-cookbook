@@ -22,6 +22,11 @@ override for them.
 |---|---|---|---|---|
 | deepseek-ai/DeepSeek-OCR-2 | 1 | 0.45 | 8192 | temperature 0.0001, top_p 1.0 |
 
+## A100 CUDA 13 environment
+
+Follow the [shared SGLang environment setup](../llm-sglang/run-book.md#a100-cuda-13-environment).
+Use the same `SERVE_SGLANG_PYTHON` when you launch the OCR server.
+
 ## Server: NVIDIA RTX 5090 (sm_120)
 
 ### Environment
