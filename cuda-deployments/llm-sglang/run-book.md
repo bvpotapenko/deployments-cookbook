@@ -24,6 +24,32 @@ sglang-kernel 0.4.10, flashinfer-python 0.7.2 and transformers 5.19.0, the
 lines the sglang 0.5.23 resolver pairs. The seed arrives with the request.
 42 is the convention.
 
+## A100 CUDA 13 environment
+
+LLM and OCR use the same SGLang environment. Start with the SGLang 0.5.23
+Python 3.12 environment described below. Select its interpreter with
+`SERVE_SGLANG_PYTHON`. Install the CUDA 13.0 compiler in that environment
+once, and repeat this step if you recreate the environment.
+
+```bash
+: "${SERVE_SGLANG_PYTHON:?Set this to the Python executable in your SGLang environment}"
+uv pip install --python "$SERVE_SGLANG_PYTHON" 'cuda-toolkit[nvcc,cccl]==13.0.3.0'
+export CUDA_HOME="$("$SERVE_SGLANG_PYTHON" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/nvidia/cu13"
+test -r "$CUDA_HOME/lib/libcudart.so.13" &&
+  { test -e "$CUDA_HOME/lib/libcudart.so" || ln -s libcudart.so.13 "$CUDA_HOME/lib/libcudart.so"; }
+export PATH="$CUDA_HOME/bin:$PATH"
+export LIBRARY_PATH="$CUDA_HOME/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+```
+
+The wheel installs `libcudart.so.13`. The link supplies the name `-lcudart`
+uses during compilation. Verify the environment before launching the server:
+
+```bash
+"$SERVE_SGLANG_PYTHON" -c 'import sglang; print(sglang.__version__)'
+"$CUDA_HOME/bin/nvcc" --version
+test "$CUDA_HOME/lib/libcudart.so" -ef "$CUDA_HOME/lib/libcudart.so.13"
+```
+
 ## Server: NVIDIA RTX 5090 (sm_120)
 
 ### Environment
