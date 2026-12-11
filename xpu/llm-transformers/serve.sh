@@ -22,13 +22,19 @@ fi
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
+# Preserve the selected environment values across vendor setup.
+model_env=("SERVE_REPORT_ENV=${SERVE_REPORT_ENV:-}")
+for key in ${SERVE_REPORT_ENV:-}; do
+  model_env+=("$key=${!key}")
+done
+
 # Priority for requested cuda over discovered env
 if [[ $DEVICE == cuda* ]]; then
   if [[ -d "$MODEL/hub" ]]; then
     export HF_HOME="$MODEL"
     export HF_HUB_OFFLINE=1
   fi
-  exec "${SERVE_PYTHON:-/root/serve-venv/bin/python}" \
+  exec env "${model_env[@]}" "${SERVE_PYTHON:-/root/serve-venv/bin/python}" \
     "$HERE/serve.py" --port "$PORT" --model "$MODEL" --device "$DEVICE"
 fi
 
@@ -40,7 +46,7 @@ ulimit -n 65536 2>/dev/null || true
 
 if python3 -c "import torch_npu" >/dev/null 2>&1; then
   source /usr/local/Ascend/ascend-toolkit/set_env.sh 2>/dev/null || true
-  exec python3 "$HERE/serve.py" --port "$PORT" --model "$MODEL" --device "$DEVICE"
+  exec env "${model_env[@]}" python3 "$HERE/serve.py" --port "$PORT" --model "$MODEL" --device "$DEVICE"
 fi
 
 IMAGE="${SERVE_NPU_IMAGE:-serve-llm-ascend-910b:latest}"
@@ -104,5 +110,6 @@ DOCKER_ARGS+=(-v "${HERE}:/deployment:ro" -w /deployment)
 
 exec docker run "${DOCKER_ARGS[@]}" "$IMAGE" bash -c '
   source /usr/local/Ascend/ascend-toolkit/set_env.sh 2>/dev/null || true
-  exec python3 serve.py --port '"$PORT"' --model '"$MODEL"' --device '"$DEVICE"'
-'
+  exec env "$@"
+' bash "${model_env[@]}" \
+  python3 serve.py --port "$PORT" --model "$MODEL" --device "$DEVICE"
