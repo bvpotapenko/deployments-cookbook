@@ -261,6 +261,7 @@ def main():
     _soft_files, hard_files = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard_files, hard_files))
 
+    keys = os.environ.get("SERVE_REPORT_ENV", "").split()
     device = args.device
 
     if device.startswith("npu"):
@@ -352,6 +353,14 @@ def main():
         "toolkit_version": (torch.version.cuda or "") if device.startswith("cuda") else "",
         "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
+    if keys:
+        info["runtime_env"] = {key: os.environ[key] for key in keys if key in os.environ}
+    if device.startswith("npu") and "TASK_QUEUE_ENABLE" in keys:
+        import ctypes
+        library = ctypes.CDLL(str(Path(torch_npu.__file__).parent / "lib/libtorch_npu.so"))
+        queue_mode = getattr(library, "_Z23OpApiGetTaskQueueEnablev")
+        queue_mode.restype = ctypes.c_uint32
+        info["task_queue_mode"] = queue_mode()
     print(f"[llm-transformers] serving on {HOST}:{args.port}: {info}", flush=True)
 
     def generate_ids(

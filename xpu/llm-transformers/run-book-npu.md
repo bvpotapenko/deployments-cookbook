@@ -123,6 +123,7 @@ Facts about a running server:
 |---|---|---|
 | `SERVE_DTYPE` | `bfloat16` on npu, `float32` on cpu | model dtype: bfloat16, float16 or float32. |
 | `SERVE_ATTN` | `eager` on npu | attention implementation the load requests. |
+| `SERVE_REPORT_ENV` | empty | Space-separated names of public runtime settings to preserve at startup and report through `/info`. For example, export `SERVE_REPORT_ENV=TASK_QUEUE_ENABLE` and `TASK_QUEUE_ENABLE=2` before launch. The server reports the process setting and the native queue mode after model load. |
 | `SERVE_NPU_IMAGE` | `serve-llm-ascend-910b:latest` | image the host-mode wrap runs. |
 | `SERVE_OUT_MOUNTS` | unset | colon-separated directories mounted read-write at the same path, so the server's output files land where the host reads them. Host mode only. |
 | `ASCEND_RT_VISIBLE_DEVICES` | `0` when both device variables are unset | card ordinals the wrap passes to the container; `ASCEND_VISIBLE_DEVICES` is the fallback. In the direct route, export them yourself. |
