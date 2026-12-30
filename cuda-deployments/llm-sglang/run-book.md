@@ -159,18 +159,23 @@ refuses to overwrite a `sitecustomize.py` it does not recognize.
 The launcher sets `SGLANG_ENABLE_JIT_DEEPGEMM=false`. The deep-gemm JIT needs
 a build toolchain, and a serving host carries none. The triton kernels are
 the supported path on this GPU. The launcher also sets
-`SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM=0`, so the batch-invariant
-triton matmul keeps deterministic inference without DeepGEMM. It raises the
+`SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM=0`, which disables DeepGEMM
+for batch-invariant matrix multiplication. It raises the
 soft file-descriptor limit to 65535, because the engine holds zmq sockets
 plus one descriptor per queued connection and the 1024 default dies with
 EMFILE mid-serve. It sets `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`.
 The weights are local, and the engine must not reach for the hub.
 
-Chunked prefill is off and the overlap scheduler is disabled in the server.
-A chunked extend samples and discards one token per chunk, and the overlap
-scheduler runs one extra decode forward. Both desynchronize the
-log-probability rows. The engine runs deterministic inference on the triton
-attention backend and opens tensor parallel over every visible card, so
+CUDA generation and scoring share one engine with Triton attention,
+scheduler overlap enabled and deterministic inference off. The server
+forwards the seed, but this sampler does not guarantee per-request
+reproducibility. Compare scores on identical frozen inputs.
+
+Chunked prefill stays off because each intermediate chunk samples a
+discarded token. During scored decode, the server verifies each row's
+sequence length and sampled ID against the returned sequence. It permits
+one extra forward at the next position when overlap schedules ahead.
+The engine opens tensor parallel over every visible card, so
 expose one card for the one-card models. The server binds 127.0.0.1 only. One
 tiny warmup generation runs before the server listens, so the first real
 request pays no compile and graph costs.
