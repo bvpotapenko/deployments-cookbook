@@ -1,12 +1,35 @@
 # Run Book: llm-transformers
 
 This deployment serves text models with transformers 5.22.1. One process
-serves the OpenAI chat and completions routes and the full-vocabulary
+serves the OpenAI chat and completions routes and the
 log-probability surface on one port. The model thread runs one generation at
 a time, whatever many connections are held open.
 
-The launcher execs `/root/serve-venv/bin/python serve.py` on a fixed path. A
-reader who builds the venv elsewhere edits that line.
+The launcher uses `/root/serve-venv/bin/python` by default. Set
+`SERVE_PYTHON` to select another interpreter. A CUDA request fails at
+startup if PyTorch cannot initialize CUDA or if automatic placement
+assigns weights to CPU or disk. Check runtime compatibility and available
+GPU memory before retrying.
+
+## Compact scores
+
+When `/info` advertises `"compact_format": "compact-v3"`, include that
+field and `"top_k_logprobs": N` in a `/score` request. N must be an integer
+from one through the vocabulary size. The sampling parameter `top_k`
+does not control score retention. Omit both output fields for full scores. Each
+compact NumPy row occupies 8N + 8 bytes in little-endian order.
+
+| Field | Type | Meaning |
+|---|---|---|
+| ids | N int32 | Highest scoring tokens, lower ID first on ties |
+| log_probs | N float32 | Log probabilities under the full distribution |
+| tail | float32 | Sum of probabilities for all other tokens |
+| mean | float32 | Mean log probability over the entire vocabulary |
+
+The writer reduces 64 rows at a time on the model device. Only compact
+fields reach host memory for compact requests. Generation still
+retains the raw logits for each step until writing starts. Float32 sums
+can differ slightly across devices because reduction order varies.
 
 ## Model parameters
 
@@ -29,8 +52,8 @@ the request; 42 is the convention.
 
 ### Environment
 
-The venv runs CPython 3.12. Build it at `/root/serve-venv`, or edit the
-launcher's last line.
+The venv runs CPython 3.12. Build it at `/root/serve-venv` or set
+`SERVE_PYTHON` to the Python executable in your environment.
 
 ```bash
 uv venv /root/serve-venv --python 3.12
