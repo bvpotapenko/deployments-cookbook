@@ -10,7 +10,7 @@ Numerics of the score path, in one place:
 
 * prefill: the ids go in as one prefill-only request (``max_new_tokens=0``)
   with ``return_logprob`` and ``logprob_start_len=0``. The engine computes
-  the logits for every position; the patch stashes them in float32; the last
+  the logits for every position; the patch stashes the requested scores; the last
   row (which predicts a token that is not there) is dropped, so n ids
   produce exactly n-1 rows.
 * decode: the request's sampling object applied exactly as given
@@ -24,8 +24,8 @@ Numerics of the score path, in one place:
   sampler.
 
 Rows land on disk through ``open_memmap`` at the final shape, filled block by
-block as the engine's stash arrives: the full-vocabulary log-softmax of an
-8,192-token decode is about 5 GB, and no stage of this file holds one."""
+block from the worker stash. Compact requests retain ranked scores and
+two summaries in the stash and in the final output."""
 
 from __future__ import annotations
 
@@ -46,7 +46,29 @@ import numpy as np
 CONTRACT_VERSION = 1
 UTF8 = "utf-8"
 STASH_WAIT_S = 60.0
-MEMMAP_BLOCK_ROWS = 512
+COMPACT_FORMAT = "compact-v3"
+
+
+def _top_k_logprobs(body: dict, vocab_size: int) -> int | None:
+    if "compact_format" not in body and "top_k_logprobs" not in body:
+        return None
+    if body.get("compact_format") != COMPACT_FORMAT:
+        raise ValueError(f"compact scores require compact_format={COMPACT_FORMAT}")
+    count = body.get("top_k_logprobs")
+    if type(count) is not int or not 1 <= count <= vocab_size:
+        raise ValueError(f"top_k_logprobs must be an integer in [1, {vocab_size}]")
+    return count
+
+
+def _score_dtype(count: int | None) -> np.dtype:
+    if count is None:
+        return np.dtype("<f4")
+    return np.dtype([
+        ("ids", "<i4", count),
+        ("log_probs", "<f4", count),
+        ("tail", "<f4"),
+        ("mean", "<f4"),
+    ])
 
 
 class ScoreFailure(RuntimeError):
@@ -57,8 +79,8 @@ def _utc_stamp() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def _clean_stash() -> set[str]:
-    """Empty the stash dir, return what is there now: the baseline for one request."""
+def _clean_stash() -> None:
+    """Empty the stash directory before a request."""
     stash = os.environ["SERVE_SGLANG_STASH_DIR"]
     for name in os.listdir(stash):
         path = Path(stash) / name
@@ -66,7 +88,6 @@ def _clean_stash() -> set[str]:
             path.unlink()
         except OSError:
             pass
-    return set()
 
 
 async def _collect_stash(kind: str) -> list[np.ndarray]:
@@ -93,7 +114,7 @@ async def _collect_stash(kind: str) -> list[np.ndarray]:
     loaded = []
     for _, path in blocks:
         with np.load(path) as archive:
-            loaded.append(np.ascontiguousarray(archive["rows"], dtype=np.float32))
+            loaded.append(archive["rows"])
         try:
             path.unlink()
             Path(f"{path}.done.json").unlink()
@@ -106,10 +127,10 @@ def _write_rows(out_dir: Path, name: str, blocks: list[np.ndarray]) -> str:
     """Stack stash blocks into out_dir/name through an open_memmap at the
     final shape: rows are copied block by block, never held whole."""
     rows = sum(block.shape[0] for block in blocks)
-    vocab = blocks[0].shape[1]
+    template = blocks[0]
     path = out_dir / name
     array = np.lib.format.open_memmap(
-        path, mode="w+", dtype=np.float32, shape=(rows, vocab)
+        path, mode="w+", dtype=template.dtype, shape=(rows, *template.shape[1:])
     )
     filled = 0
     for block in blocks:
@@ -178,8 +199,7 @@ def _sampling_params(max_new_tokens: int, seed: int, sampling: dict,
 
 
 async def _score_prefill(engine, input_ids: list[int], seed: int):
-    """Teacher forced: n ids in, n-1 full-vocabulary rows out. No token is generated."""
-    _clean_stash()
+    """Teacher forced: n ids in, n-1 score rows out. No token is generated."""
     await engine.async_generate(
         input_ids=input_ids,
         sampling_params=_sampling_params(0, seed, NEUTRAL_SAMPLING, False),
@@ -203,7 +223,6 @@ async def _score_prefill(engine, input_ids: list[int], seed: int):
 async def _score_decode(engine, input_ids: list[int], max_new_tokens: int,
                         seed: int, sampling: dict, allow_eos: bool):
     """Generate with the request's seed; one row per generated token."""
-    _clean_stash()
     done = await engine.async_generate(
         input_ids=input_ids,
         sampling_params=_sampling_params(max_new_tokens, seed, sampling, allow_eos),
@@ -239,7 +258,13 @@ async def score(engine, body: dict, lock: asyncio.Lock) -> dict:
     out_dir = Path(body["out_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
     seed = int(body.get("seed", 42))
+    count = _top_k_logprobs(body, engine.vocab_size)
+    dtype = _score_dtype(count)
     async with lock:
+        # Scheduler workers share the stash directory but not the adapter environment.
+        _clean_stash()
+        layout = Path(os.environ["SERVE_SGLANG_STASH_DIR"]) / "layout.json"
+        layout.write_text(json.dumps([engine.vocab_size, count]), encoding=UTF8)
         if body["mode"] == "prefill":
             # sampling is carried but ignored: prefill is teacher forced
             blocks = await _score_prefill(engine, input_ids, seed)
@@ -253,6 +278,9 @@ async def score(engine, body: dict, lock: asyncio.Lock) -> dict:
             consumed = input_ids + output_ids
         else:
             raise ScoreFailure(f"unknown mode {body['mode']!r}; the contract serves prefill and decode")
+    shape = (engine.vocab_size,) if count is None else ()
+    if any(block.dtype != dtype or block.shape[1:] != shape for block in blocks):
+        raise ScoreFailure("scheduler score layout differs from the requested layout")
     n_positions = sum(block.shape[0] for block in blocks)
     files = {
         "log_probs": _write_rows(out_dir, "log_probs.npy", blocks),
@@ -560,6 +588,7 @@ def _nvidia_driver() -> str:
 def _engine_info(engine) -> dict:
     return {
         "contract_version": CONTRACT_VERSION,
+        "compact_format": COMPACT_FORMAT,
         "model_id": engine.model_id,
         "model_revision": engine.model_revision,
         "tokenizer_id": engine.tokenizer_id,

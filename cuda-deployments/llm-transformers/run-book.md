@@ -13,14 +13,15 @@ Check that the driver supports the installed PyTorch CUDA runtime.
 
 ## Compact scores
 
-When `/info` advertises `"compact_format": "compact-v2"`, include that
-field in a `/score` request to write compact scores. Omit it for the full
-vocabulary. Each compact NumPy row occupies 176 bytes in little-endian order.
+When `/info` advertises `"compact_format": "compact-v3"`, include that
+field and `"top_k_logprobs": N` in a `/score` request. N must be an integer
+from one through the vocabulary size. Omit both for full scores. Each
+compact NumPy row occupies 8N + 8 bytes in little-endian order.
 
 | Field | Type | Meaning |
 |---|---|---|
-| ids | 21 int32 | Highest scoring tokens, lower ID first on ties |
-| log_probs | 21 float32 | Log probabilities under the full distribution |
+| ids | N int32 | Highest scoring tokens, lower ID first on ties |
+| log_probs | N float32 | Log probabilities under the full distribution |
 | tail | float32 | Sum of probabilities for all other tokens |
 | mean | float32 | Mean log probability over the entire vocabulary |
 

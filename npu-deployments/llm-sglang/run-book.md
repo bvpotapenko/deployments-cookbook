@@ -2,12 +2,29 @@
 
 This deployment serves text models with SGLang 0.5.22, built from source for
 the Ascend device. One process serves the OpenAI chat surface and the
-full-vocabulary log-probability surface on one port. The log-probability
+log-probability surface on one port. The log-probability
 surface reports one row per position: the float32 log-softmax of the raw
 logits, computed before the sampler. Token ids reach the engine verbatim: no
 BOS token, no chat template, no truncation. Every row entry is finite.
 `sitecustomize.py` is the patch layer that stashes those rows at
 engine-internal entry points, so it must load in every engine process.
+
+## Score output
+
+`GET /info` advertises `compact_format` as `compact-v3`. To retain N tokens
+per prefill or decode position, send `"compact_format":"compact-v3"` and
+`"top_k_logprobs":N` in `POST /score`. N must be an integer from 1 through
+the model vocabulary size. Omit both fields for the full float32 matrix.
+Sampling `top_k` has no effect on the output layout.
+
+Each compact row stores N int32 token IDs ranked by decreasing score,
+N original float32 log probabilities, the omitted probability mass and
+the full vocabulary mean log probability. Ties prefer smaller token IDs.
+The row takes `8*N + 8` bytes.
+
+The scheduler reduces scores on the device before writing the stash.
+One score request owns the stash directory at a time. Start one server
+per stash directory. Restart with the updated launcher and patch together.
 
 ## Model parameters
 

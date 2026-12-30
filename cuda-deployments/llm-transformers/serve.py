@@ -15,7 +15,6 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from importlib import metadata
 from pathlib import Path
-from typing import Any
 from uuid import uuid4
 
 import numpy as np
@@ -206,14 +205,24 @@ def nvidia_driver() -> str:
     return match.group(1) if match else ""
 
 
-TOP = 21
-COMPACT_FORMAT = "compact-v2"
-COMPACT_DTYPE = np.dtype([
-    ("ids", "<i4", TOP),
-    ("log_probs", "<f4", TOP),
-    ("tail", "<f4"),
-    ("mean", "<f4"),
-])
+COMPACT_FORMAT = "compact-v3"
+
+
+def score_dtype(body: dict, vocab_size: int) -> np.dtype:
+    """Only explicit compact requests carry a retained token count."""
+    if "compact_format" not in body and "top_k_logprobs" not in body:
+        return np.dtype(np.float32)
+    count = body.get("top_k_logprobs")
+    if body.get("compact_format") != COMPACT_FORMAT:
+        raise ValueError("unsupported compact_format")
+    if type(count) is not int or not 1 <= count <= vocab_size:
+        raise ValueError("top_k_logprobs must be a positive integer within the vocabulary")
+    return np.dtype([
+        ("ids", "<i4", count),
+        ("log_probs", "<f4", count),
+        ("tail", "<f4"),
+        ("mean", "<f4"),
+    ])
 
 
 SAMPLING_FIELDS = ("temperature", "top_p", "top_k", "min_p", "repetition_penalty", "presence_penalty")
@@ -243,7 +252,7 @@ def resolve_sampling(sampling: dict) -> dict:
 
 def compact_rows(rows: torch.Tensor, target: np.ndarray) -> None:
     """Rank on device. Stable order gives lower IDs priority on ties."""
-    indices = torch.argsort(rows, dim=1, descending=True, stable=True)[:, :TOP]
+    indices = torch.argsort(rows, dim=1, descending=True, stable=True)[:, :target["ids"].shape[1]]
     scores = rows.gather(1, indices)
     omitted = rows.exp()
     omitted.scatter_(1, indices, 0)
@@ -257,14 +266,14 @@ def write_log_probs(
     logits: torch.Tensor | tuple[torch.Tensor, ...],
     out_dir: Path,
     vocab_size: int,
-    compact: bool,
+    layout: np.dtype,
 ) -> int:
     """Write prefill rows or generated steps directly into the requested layout."""
     n_rows = len(logits)
     array = np.lib.format.open_memmap(
         out_dir / "log_probs.npy", mode="w+",
-        dtype=COMPACT_DTYPE if compact else np.float32,
-        shape=(n_rows,) if compact else (n_rows, vocab_size),
+        dtype=layout,
+        shape=(n_rows,) if layout.fields else (n_rows, vocab_size),
     )
     for start in range(0, n_rows, WRITE_CHUNK):
         stop = min(start + WRITE_CHUNK, n_rows)
@@ -272,7 +281,7 @@ def write_log_probs(
         if not isinstance(batch, torch.Tensor):
             batch = torch.cat(batch, dim=0)
         chunk = torch.log_softmax(batch[:, :vocab_size].float(), dim=-1)
-        if compact:
+        if layout.fields:
             compact_rows(chunk, array[start:stop])
         else:
             array[start:stop] = chunk.cpu().numpy()
@@ -341,6 +350,11 @@ def main():
     if not spread:
         model = model.to(device)
     model = model.eval()
+    placements = {str(p.device) for p in model.parameters()}
+    if device.startswith("cuda"):
+        placements.update(str(place) for place in getattr(model, "hf_device_map", {}).values())
+        if any(not (place.isdecimal() or place.split(":")[0] == "cuda") for place in placements):
+            raise RuntimeError(f"Requested {device}, automatic placement resolved to {sorted(placements)}")
     device = str(model.device)
     vocab_size = int(model.config.vocab_size)
     pad_token_id = tokenizer.pad_token_id
@@ -364,8 +378,7 @@ def main():
         "toolkit_version": torch.version.cuda or "",
         "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
-    if vocab_size >= TOP:
-        info["compact_format"] = COMPACT_FORMAT
+    info["compact_format"] = COMPACT_FORMAT
     print(f"[llm-transformers] serving on {HOST}:{args.port}: {info}", flush=True)
 
     def generate_ids(
@@ -409,11 +422,11 @@ def main():
             streamer.on_finalized_text("", stream_end=True)
             raise
 
-    def prefill(prompt_ids: list[int], out_dir: Path, compact: bool) -> int:
+    def prefill(prompt_ids: list[int], out_dir: Path, layout: np.dtype) -> int:
         ids = torch.tensor([prompt_ids], dtype=torch.long, device=device)
         with torch.no_grad():
             logits = model(input_ids=ids, attention_mask=torch.ones_like(ids)).logits[0]
-        return write_log_probs(logits[:-1], out_dir, vocab_size, compact)
+        return write_log_probs(logits[:-1], out_dir, vocab_size, layout)
 
     def decode(
         prompt_ids: list[int], max_new_tokens: int, seed: int, sampling: dict, allow_eos: bool,
@@ -428,16 +441,13 @@ def main():
 
     @route(SCORE)
     def score(body: dict) -> dict:
-        requested = body.get("compact_format", "")
-        if requested and (requested != COMPACT_FORMAT or vocab_size < TOP):
-            raise ValueError(f"unsupported compact format {requested!r} for vocabulary {vocab_size}")
-        compact = requested == COMPACT_FORMAT
+        layout = score_dtype(body, vocab_size)
         prompt_ids = [int(token) for token in body["input_ids"]]
         out_dir = Path(body["out_dir"])
         out_dir.mkdir(parents=True, exist_ok=True)
         if body["mode"] == PREFILL:
             # sampling is carried but ignored: prefill is teacher forced
-            n_rows = prefill(prompt_ids, out_dir, compact)
+            n_rows = prefill(prompt_ids, out_dir, layout)
             consumed, output_ids, text = prompt_ids, [], None
         else:
             logits, consumed, output_ids, text = decode(
@@ -447,7 +457,7 @@ def main():
                 resolve_sampling(body.get("sampling") or {}),
                 bool(body.get("allow_eos", False)),
             )
-            n_rows = write_log_probs(logits, out_dir, vocab_size, compact)
+            n_rows = write_log_probs(logits, out_dir, vocab_size, layout)
         np.save(out_dir / "input_ids.npy", np.asarray(consumed, dtype=np.int32), allow_pickle=False)
         if text is not None:
             (out_dir / "text.txt").write_text(text, encoding=UTF8)

@@ -21,9 +21,7 @@ Numerics of the score path, in one place:
   stashed before the sampler touches the logits, so they are the model's own
   distribution; the emitted ids come from SGLang's own sampler.
 
-Rows land on disk through ``open_memmap`` at the final shape, filled block by
-block as the engine's stash arrives: the full-vocabulary log-softmax of an
-8,192-token decode is about 5 GB, and no stage of this file holds one."""
+Compact scoring reduces each block on device before writing the stash."""
 
 from __future__ import annotations
 
@@ -39,11 +37,23 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
+from sitecustomize import _score_dtype
 
 CONTRACT_VERSION = 1
 UTF8 = "utf-8"
 STASH_WAIT_S = 60.0
-MEMMAP_BLOCK_ROWS = 512
+COMPACT_FORMAT = "compact-v3"
+
+
+def _top_k_logprobs(body: dict, vocab_size: int) -> int | None:
+    if "compact_format" not in body and "top_k_logprobs" not in body:
+        return None
+    if body.get("compact_format") != COMPACT_FORMAT:
+        raise ValueError(f"compact scores require compact_format={COMPACT_FORMAT}")
+    count = body.get("top_k_logprobs")
+    if type(count) is not int or not 1 <= count <= vocab_size:
+        raise ValueError(f"top_k_logprobs must be an integer in [1, {vocab_size}]")
+    return count
 
 
 class ScoreFailure(RuntimeError):
@@ -54,8 +64,8 @@ def _utc_stamp() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def _clean_stash() -> set[str]:
-    """Empty the stash dir, return what is there now: the baseline for one request."""
+def _clean_stash() -> None:
+    """Discard archives left by the previous request."""
     stash = os.environ["SERVE_SGLANG_STASH_DIR"]
     for name in os.listdir(stash):
         path = Path(stash) / name
@@ -63,7 +73,6 @@ def _clean_stash() -> set[str]:
             path.unlink()
         except OSError:
             pass
-    return set()
 
 
 async def _collect_stash(kind: str) -> list[np.ndarray]:
@@ -88,7 +97,7 @@ async def _collect_stash(kind: str) -> list[np.ndarray]:
     loaded = []
     for _, path in blocks:
         with np.load(path) as archive:
-            loaded.append(np.ascontiguousarray(archive["rows"], dtype=np.float32))
+            loaded.append(archive["rows"])
         try:
             path.unlink()
             Path(f"{path}.done.json").unlink()
@@ -101,10 +110,9 @@ def _write_rows(out_dir: Path, name: str, blocks: list[np.ndarray]) -> str:
     """Stack stash blocks into out_dir/name through an open_memmap at the
     final shape: rows are copied block by block, never held whole."""
     rows = sum(block.shape[0] for block in blocks)
-    vocab = blocks[0].shape[1]
     path = out_dir / name
     array = np.lib.format.open_memmap(
-        path, mode="w+", dtype=np.float32, shape=(rows, vocab)
+        path, mode="w+", dtype=blocks[0].dtype, shape=(rows, *blocks[0].shape[1:])
     )
     filled = 0
     for block in blocks:
@@ -166,8 +174,7 @@ def _sampling_params(max_new_tokens: int, seed: int, sampling: dict) -> dict:
 
 
 async def _score_prefill(engine, input_ids: list[int], seed: int):
-    """Teacher forced: n ids in, n-1 full-vocabulary rows out. No token is generated."""
-    _clean_stash()
+    """Teacher forced: n ids in, n-1 rows out. No token is generated."""
     await engine.async_generate(
         input_ids=input_ids,
         sampling_params=_sampling_params(0, seed, NEUTRAL_SAMPLING),
@@ -191,7 +198,6 @@ async def _score_prefill(engine, input_ids: list[int], seed: int):
 async def _score_decode(engine, input_ids: list[int], max_new_tokens: int,
                         seed: int, sampling: dict):
     """Generate with the request's seed; one row per generated token."""
-    _clean_stash()
     done = await engine.async_generate(
         input_ids=input_ids,
         sampling_params=_sampling_params(max_new_tokens, seed, sampling),
@@ -224,20 +230,32 @@ async def score(engine, body: dict, lock: asyncio.Lock) -> dict:
     out_dir = Path(body["out_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
     seed = int(body.get("seed", 42))
+    count = _top_k_logprobs(body, engine.vocab_size)
     async with lock:
-        if body["mode"] == "prefill":
-            # sampling is carried but ignored: prefill is teacher forced
-            blocks = await _score_prefill(engine, input_ids, seed)
-            output_ids: list[int] = []
-            consumed = input_ids
-        elif body["mode"] == "decode":
-            blocks, output_ids = await _score_decode(
-                engine, input_ids, int(body["max_new_tokens"]), seed,
-                _resolve_sampling(body),
-            )
-            consumed = input_ids + output_ids
-        else:
-            raise ScoreFailure(f"unknown mode {body['mode']!r}; the contract serves prefill and decode")
+        _clean_stash()
+        layout = Path(os.environ["SERVE_SGLANG_STASH_DIR"]) / "layout.json"
+        layout.write_text(json.dumps([engine.vocab_size, count]), encoding=UTF8)
+        try:
+            if body["mode"] == "prefill":
+                # sampling is carried but ignored: prefill is teacher forced
+                blocks = await _score_prefill(engine, input_ids, seed)
+                output_ids: list[int] = []
+                consumed = input_ids
+            elif body["mode"] == "decode":
+                blocks, output_ids = await _score_decode(
+                    engine, input_ids, int(body["max_new_tokens"]), seed,
+                    _resolve_sampling(body),
+                )
+                consumed = input_ids + output_ids
+            else:
+                raise ScoreFailure(f"unknown mode {body['mode']!r}; the contract serves prefill and decode")
+        finally:
+            layout.unlink(missing_ok=True)
+    expected = () if count else (engine.vocab_size,)
+    if not blocks or any(
+        block.dtype != _score_dtype(count) or block.shape[1:] != expected for block in blocks
+    ):
+        raise ScoreFailure("stash rows do not match the requested score format")
     n_positions = sum(block.shape[0] for block in blocks)
     files = {
         "log_probs": _write_rows(out_dir, "log_probs.npy", blocks),
@@ -513,6 +531,7 @@ class ServingEngine:
 def _engine_info(engine, device: str) -> dict:
     return {
         "contract_version": CONTRACT_VERSION,
+        "compact_format": COMPACT_FORMAT,
         "model_id": engine.model_id,
         "model_revision": engine.model_revision,
         "tokenizer_id": engine.tokenizer_id,
@@ -683,12 +702,10 @@ async def run_server(port: int, model: str, device: str) -> None:
 
     # One tiny generation so the first real request does not pay compile and
     # graph costs; the stash it would write is cleaned on both sides.
-    _clean_stash()
     await engine.async_generate(
         input_ids=[151644, 872, 198],
         sampling_params={"max_new_tokens": 1, "temperature": 1.0, "sampling_seed": 0},
     )
-    _clean_stash()
 
     score_lock = asyncio.Lock()
     server = await asyncio.start_server(

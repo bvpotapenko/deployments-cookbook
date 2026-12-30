@@ -1,13 +1,12 @@
-"""Expose full-vocabulary log probabilities for SGLang scoring requests.
+"""Expose full or compact log probabilities for SGLang scoring requests.
 
 Imported by ``site`` in every python process this deployment starts (the
 adapter and the spawned scheduler/detokenizer processes), through the
 site-packages copy ``serve.sh`` installs. It imports nothing heavy at
 startup; the patches are applied when SGLang's own modules finish loading.
 
-Two monkeypatches, both additive: the original computation still runs and
-feeds SGLang's own logprob plumbing; the patch writes the full-vocabulary
-distribution of the scored positions where ``serve.py`` collects it.
+The hooks preserve the original computation and store the requested score
+rows for ``serve.py`` to collect.
 
 * ``LogitsProcessor._get_logits`` is where the lm head turns hidden states
   into logits. In the extend-with-logprob path (a prefill scored with
@@ -58,10 +57,8 @@ request is in flight at a time (the adapter serialises /score), so
 "every archive newer than the ones seen when the request started" belongs to
 that request -- no rid needs to travel into the scheduler.
 
-Rows are written to disk in sub-blocks (512 rows per archive) as they are
-computed: the full-vocabulary log-softmax of an 8,600-position prefill is
-about 5 GB in float32, and the contract makes that the memory budget, on the
-device and off it.
+The adapter writes the score request width under its lock. The scheduler
+reduces compact rows before it writes any stash archive.
 """
 
 import importlib.abc
@@ -83,7 +80,7 @@ STASH_DIR = (
 # this file (pip runs python with the deployment dir on sys.path) must never
 # install patches into a process that is not the engine.
 CAPTURE_MODE = bool(os.environ.get("SERVE_SGLANG_STASH_DIR"))
-SUB_BLOCK_ROWS = 512
+SUB_BLOCK_ROWS = 64
 
 
 def _stub_sgl_kernel_finder() -> None:
@@ -189,18 +186,56 @@ def _patch_log(message: str) -> None:
     print(f"[serve-patch] {message}", file=sys.stderr, flush=True)
 
 
-def _stash(kind: str, rows, counter: list) -> None:
-    """Write float32 log-softmax rows to disk in 512-row sub-blocks."""
+def _score_dtype(count: int | None):
+    import numpy as np
+
+    if count is None:
+        return np.dtype("<f4")
+    return np.dtype([
+        ("ids", "<i4", count),
+        ("log_probs", "<f4", count),
+        ("tail", "<f4"),
+        ("mean", "<f4"),
+    ])
+
+
+def _compact_rows(rows, count):
+    """Rank on device and transfer the retained scores and two reductions."""
     import numpy as np
     import torch
 
+    result = np.empty(len(rows), dtype=_score_dtype(count))
+    ids = torch.argsort(rows, dim=1, descending=True, stable=True)[:, :count]
+    scores = rows.gather(1, ids)
+    omitted = rows.exp()
+    omitted.scatter_(1, ids, 0)
+    result["ids"] = ids.int().cpu().numpy()
+    result["log_probs"] = scores.cpu().numpy()
+    result["tail"] = omitted.sum(dim=1).cpu().numpy()
+    result["mean"] = rows.mean(dim=1).cpu().numpy()
+    return result
+
+
+def _stash(kind: str, rows, counter: list) -> None:
+    """Use the layout selected for the in-flight score request."""
+    import numpy as np
+    import torch
+
+    try:
+        with open(os.path.join(STASH_DIR, "layout.json"), encoding="utf-8") as layout:
+            vocab_size, count = json.load(layout)
+    except FileNotFoundError:
+        return
+    if rows.shape[1] < vocab_size:
+        raise ValueError("logits narrower than the configured vocabulary")
     total = rows.shape[0]
     for start in range(0, total, SUB_BLOCK_ROWS):
-        block = torch.log_softmax(rows[start:start + SUB_BLOCK_ROWS].to(torch.float32), dim=-1)
+        logits = rows[start:start + SUB_BLOCK_ROWS, :vocab_size].detach()
+        block = torch.log_softmax(logits.float(), dim=-1)
         counter[0] += 1
         path = os.path.join(STASH_DIR, f"{kind}_{counter[0]:08d}.npz")
         try:
-            np.savez(path, rows=block.detach().cpu().numpy())
+            np.savez(path, rows=_compact_rows(block, count) if count else block.cpu().numpy())
             with open(path + ".done.json", "w", encoding="utf-8") as done:
                 json.dump({"kind": kind}, done)
         except Exception as failure:

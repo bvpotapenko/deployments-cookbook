@@ -1,4 +1,4 @@
-"""Expose full-vocabulary log probabilities for SGLang scoring requests.
+"""Expose full or compact log probabilities for SGLang scoring requests.
 
 Imported by ``site`` in every python process this deployment starts (the
 adapter and the spawned scheduler/detokenizer processes), through the
@@ -7,7 +7,7 @@ the patches are applied when SGLang's own modules finish loading.
 
 Two monkeypatches plus one launch shim, all additive: the original
 computation still runs and feeds SGLang's own logprob plumbing; the patch
-writes the full-vocabulary distribution of the scored positions where
+writes the requested score representation of the scored positions where
 ``serve.py`` collects it.
 
 * ``InputLogprobProcessor.forward`` computes the input rows through an
@@ -229,6 +229,36 @@ def _apply_patch(fullname: str) -> None:
         _patch_log(f"FAILED: {fullname}: {type(failure).__name__}: {failure}")
 
 
+def _score_rows(rows):
+    """Reduce on the device before transferring rows to the worker stash."""
+    import numpy as np
+
+    with open(os.path.join(STASH_DIR, "layout.json"), encoding="utf-8") as layout:
+        vocab, count = json.load(layout)
+    if rows.ndim != 2 or rows.shape[1] != vocab:
+        raise ValueError(f"unexpected score shape {rows.shape} for vocabulary {vocab}")
+    if count is None:
+        return rows.cpu().numpy()
+    dtype = np.dtype([
+        ("ids", "<i4", count),
+        ("log_probs", "<f4", count),
+        ("tail", "<f4"),
+        ("mean", "<f4"),
+    ])
+    result = np.empty(len(rows), dtype=dtype)
+    for start in range(0, len(rows), 64):
+        values = rows[start:start + 64]
+        target = result[start:start + 64]
+        ids = torch.argsort(values, dim=1, descending=True, stable=True)[:, :count]
+        omitted = values.exp()
+        omitted.scatter_(1, ids, 0)
+        target["ids"] = ids.int().cpu().numpy()
+        target["log_probs"] = values.gather(1, ids).cpu().numpy()
+        target["tail"] = omitted.sum(dim=1).cpu().numpy()
+        target["mean"] = values.mean(dim=1).cpu().numpy()
+    return result
+
+
 def _stash(kind: str, rows, counter: list) -> None:
     import numpy as np
 
@@ -237,7 +267,7 @@ def _stash(kind: str, rows, counter: list) -> None:
     counter[0] += 1
     path = os.path.join(STASH_DIR, f"{kind}_{os.getpid()}_{counter[0]:08d}.npz")
     try:
-        np.savez(path, rows=rows.detach().to("cpu", torch.float32).numpy())
+        np.savez(path, rows=_score_rows(rows.detach()))
         with open(path + ".done.json", "w", encoding="utf-8") as done:
             json.dump({"kind": kind}, done)
     except Exception as failure:

@@ -54,8 +54,51 @@ UTF8 = "utf-8"
 SINKS: dict[str, "LogprobSink"] = {}
 
 
+COMPACT_FORMAT = "compact-v3"
+
+
+def _top_k_logprobs(body: dict, vocab_size: int) -> int | None:
+    if "compact_format" not in body and "top_k_logprobs" not in body:
+        return None
+    if body.get("compact_format") != COMPACT_FORMAT:
+        raise ValueError(f"compact scores require compact_format={COMPACT_FORMAT}")
+    count = body.get("top_k_logprobs")
+    if type(count) is not int or not 1 <= count <= vocab_size:
+        raise ValueError(f"top_k_logprobs must be an integer in [1, {vocab_size}]")
+    return count
+
+
+def _score_dtype(count: int | None) -> np.dtype:
+    if count is None:
+        return np.dtype("<f4")
+    return np.dtype([
+        ("ids", "<i4", count),
+        ("log_probs", "<f4", count),
+        ("tail", "<f4"),
+        ("mean", "<f4"),
+    ])
+
+
+def _compact_rows(rows: np.ndarray, count: int) -> np.ndarray:
+    """Keep the lowest IDs on ties, including ties at the cutoff."""
+    result = np.empty(len(rows), dtype=_score_dtype(count))
+    for row, target in zip(rows, result):
+        cutoff = np.partition(row, -count)[-count]
+        above = np.flatnonzero(row > cutoff)
+        tied = np.flatnonzero(row == cutoff)
+        ids = np.concatenate((above, tied[:count - len(above)]))
+        ids = ids[np.argsort(-row[ids], kind="stable")]
+        target["ids"] = ids
+        target["log_probs"] = row[ids]
+        target["mean"] = row.mean()
+        omitted = np.exp(row)
+        omitted[ids] = 0
+        target["tail"] = omitted.sum()
+    return result
+
+
 class LogprobSink:
-    """Streams one request's full-vocabulary logprob rows into a .npy memmap.
+    """Streams one request's full or compact rows into a .npy memmap.
 
     Opened at the final shape before the engine runs; every chunk the tap
     receives is scattered into token-id order and flushed immediately, so the
@@ -63,14 +106,16 @@ class LogprobSink:
     for finiteness and log-softmax normalization while it is cheap.
     """
 
-    def __init__(self, path: Path, vocab_size: int, max_rows: int):
+    def __init__(self, path: Path, vocab_size: int, max_rows: int, count: int | None):
         self.path = path
         self.vocab_size = vocab_size
         self.max_rows = max_rows
+        self.count = count
         self.filled = 0
         self.max_abs_logsumexp = 0.0
         self._mm = np.lib.format.open_memmap(
-            path, mode="w+", dtype=np.float32, shape=(max_rows, vocab_size)
+            path, mode="w+", dtype=_score_dtype(count),
+            shape=(max_rows,) if count else (max_rows, vocab_size),
         )
 
     def write_rows(
@@ -106,7 +151,14 @@ class LogprobSink:
                     "columns); refusing to write misaligned log-probs"
                 )
         chunk = self._mm[self.filled : self.filled + rows]
-        np.put_along_axis(chunk, ids, values, axis=1)
+        if self.count is None:
+            np.put_along_axis(chunk, ids, values, axis=1)
+        else:
+            for start in range(0, rows, 64):
+                block = slice(start, start + 64)
+                ordered = np.empty_like(values[block])
+                np.put_along_axis(ordered, ids[block], values[block], axis=1)
+                chunk[block] = _compact_rows(ordered, self.count)
         self.filled += rows
         worst = float(np.abs(np.logaddexp.reduce(values, axis=1)).max())
         if worst > 1e-3:
@@ -122,9 +174,13 @@ class LogprobSink:
         (a run-to-EOS decode), by patching the .npy header's shape."""
         rows = self.filled
         self._mm.flush()
+        shape = (rows, *self._mm.shape[1:])
+        size = self._mm.offset + rows * self._mm.strides[0]
         del self._mm
         if rows != self.max_rows:
-            _rewrite_npy_shape(self.path, (rows, self.vocab_size))
+            _rewrite_npy_shape(self.path, shape)
+            with self.path.open("r+b") as handle:
+                handle.truncate(size)
         return rows, self.max_abs_logsumexp
 
 
@@ -200,8 +256,6 @@ def _install_logprobs_tap() -> None:
 
     def from_new_request(cls, tokenizer, request):
         processor = original_from_new_request(cls, tokenizer, request)
-        processor.serve_prompt_chunks = []
-        processor.serve_sample_chunks = []
         # The input processor copies the caller's id to external_req_id and
         # re-spells request_id with a random suffix, so the sink must be
         # looked up by the external id (exact), then by prefix.
@@ -220,7 +274,6 @@ def _install_logprobs_tap() -> None:
         sink = getattr(self, "serve_sink", None)
         if output.new_prompt_logprobs_tensors is not None:
             tensors = output.new_prompt_logprobs_tensors
-            self.serve_prompt_chunks.append(tensors)
             rows = int(tensors.logprobs.shape[0])
             self.prompt_logprobs.extend([{} for _ in range(rows)])
             if sink is not None:
@@ -231,7 +284,6 @@ def _install_logprobs_tap() -> None:
                 )
         if output.new_logprobs is not None:
             lists = output.new_logprobs
-            self.serve_sample_chunks.append(lists)
             rows = int(lists.logprobs.shape[0])
             self.logprobs.extend([{} for _ in range(rows)])
             if sink is not None:
@@ -297,6 +349,7 @@ def _resolve_sampling(body: dict) -> dict:
 
 
 async def _score(engine, body: dict, vocab_size: int) -> dict:
+    count = _top_k_logprobs(body, vocab_size)
     mode = body["mode"]
     if mode not in ("prefill", "decode"):
         raise ValueError(f"unknown mode {mode!r}; the contract names prefill and decode")
@@ -316,7 +369,7 @@ async def _score(engine, body: dict, vocab_size: int) -> dict:
         max_rows = int(body["max_new_tokens"])
         if max_rows <= 0:
             raise ValueError("decode requires max_new_tokens > 0")
-    sink = LogprobSink(out_dir / "log_probs.npy", vocab_size, max_rows)
+    sink = LogprobSink(out_dir / "log_probs.npy", vocab_size, max_rows, count)
     SINKS[request_id] = sink
     try:
         final = None
@@ -518,6 +571,7 @@ def main() -> int:
                 device = cli.device
             info = {
                 "contract_version": CONTRACT_VERSION,
+                "compact_format": COMPACT_FORMAT,
                 "model_id": model_id,
                 "model_revision": model_revision,
                 "tokenizer_id": model_id,
