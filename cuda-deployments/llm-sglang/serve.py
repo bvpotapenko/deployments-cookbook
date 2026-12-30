@@ -15,11 +15,11 @@ Numerics of the score path, in one place:
   produce exactly n-1 rows.
 * decode: the request's sampling object applied exactly as given
   (temperature, top_p, top_k, min_p, repetition_penalty, presence_penalty; all
-  native engine knobs) and the request's seed. ``allow_eos`` false, the default,
+  native engine knobs) with the requested seed forwarded. ``allow_eos`` false, the default,
   sets ``min_new_tokens=max_new_tokens`` and ``ignore_eos``, so exactly the
   requested number of tokens come out. True stops at EOS, at most that many;
   the EOS id stays in ``output_ids`` and keeps its row. One row per generated
-  token either way. Rows are stashed before the sampler touches the logits, so
+  token either way. Rows are computed before the sampler touches the logits, so
   they are the model's own distribution; the emitted ids come from SGLang's own
   sampler.
 
@@ -90,7 +90,7 @@ def _clean_stash() -> None:
             pass
 
 
-async def _collect_stash(kind: str) -> list[np.ndarray]:
+async def _collect_stash(kind: str, output_ids: list[int] | None = None, prefix: int = 0) -> list[np.ndarray]:
     """Every complete stash archive of one kind, in write order, then delete them."""
     stash = os.environ["SERVE_SGLANG_STASH_DIR"]
     deadline = time.monotonic() + STASH_WAIT_S
@@ -112,9 +112,19 @@ async def _collect_stash(kind: str) -> list[np.ndarray]:
         raise ScoreFailure(f"the engine wrote no {kind} log-prob rows into {stash}")
     blocks.sort(key=lambda block: block[0])
     loaded = []
-    for _, path in blocks:
+    if output_ids is not None and len(blocks) not in (len(output_ids), len(output_ids) + 1):
+        raise ScoreFailure(f"{len(blocks)} decode blocks for {len(output_ids)} tokens")
+    for step, (_, path) in enumerate(blocks):
         with np.load(path) as archive:
-            loaded.append(archive["rows"])
+            rows = archive["rows"]
+            if output_ids is not None:
+                if rows.shape[0] != 1 or int(archive["length"].item()) != prefix + step:
+                    raise ScoreFailure(f"mixed batch or misaligned decode at step {step}")
+                if step < len(output_ids) and int(archive["token"].item()) != output_ids[step]:
+                    raise ScoreFailure(f"wrong sampled token at step {step}")
+            # Overlap can launch one final forward before observing completion.
+            if output_ids is None or step < len(output_ids):
+                loaded.append(rows)
         try:
             path.unlink()
             Path(f"{path}.done.json").unlink()
@@ -222,7 +232,7 @@ async def _score_prefill(engine, input_ids: list[int], seed: int):
 
 async def _score_decode(engine, input_ids: list[int], max_new_tokens: int,
                         seed: int, sampling: dict, allow_eos: bool):
-    """Generate with the request's seed; one row per generated token."""
+    """Generate with the serving sampler; one row per generated token."""
     done = await engine.async_generate(
         input_ids=input_ids,
         sampling_params=_sampling_params(max_new_tokens, seed, sampling, allow_eos),
@@ -230,15 +240,7 @@ async def _score_decode(engine, input_ids: list[int], max_new_tokens: int,
         logprob_start_len=-1,
     )
     output_ids = [int(token) for token in done["output_ids"]]
-    blocks = await _collect_stash("decode")
-    rows = sum(block.shape[0] for block in blocks)
-    # One ModelRunner.sample call per generated id, overlap scheduler off. Any
-    # other count is a request sharing the batch, and its rows carry no id.
-    if rows != len(output_ids):
-        raise ScoreFailure(
-            f"{rows} stashed rows for {len(output_ids)} generated ids: a mixed batch "
-            "(another request shared a forward) or a lost stash"
-        )
+    blocks = await _collect_stash("decode", output_ids, len(input_ids))
     return blocks, output_ids
 
 
@@ -504,11 +506,7 @@ class ServingEngine:
             # a chunked extend samples a token per chunk and all but the last
             # are discarded, which the score path cannot tell from real steps.
             "chunked_prefill_size": -1,
-            # The overlap scheduler launches one more decode forward for a
-            # request that finished in the previous iteration; single-request
-            # scoring gets nothing from overlap, and the phantom row would
-            # fail the decode's row count.
-            "disable_overlap_schedule": True,
+            "disable_overlap_schedule": not is_cuda,
             # The 8192 default fits most families; a family with longer
             # prompts (the llm replay longform is 8,494 ids) overrides it.
             "max_prefill_tokens": int(os.environ.get("SERVE_SGLANG_MAX_PREFILL_TOKENS", "8192")),
@@ -525,7 +523,7 @@ class ServingEngine:
         if is_cuda:
             kwargs["tp_size"] = torch.cuda.device_count()
             kwargs["attention_backend"] = "triton"
-            kwargs["enable_deterministic_inference"] = True
+            kwargs["enable_deterministic_inference"] = False
         print(f"[serve] engine args: {kwargs}", flush=True)
         self.engine = Engine(**kwargs)
 

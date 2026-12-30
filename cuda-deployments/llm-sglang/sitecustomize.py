@@ -31,11 +31,9 @@ writes the requested score representation of the scored positions where
   distribution, not the one the samples come from: ``_preprocess_logits``,
   whose penalizers write in place in the iteration order of a set of classes,
   which can differ per process (so no tap inside one of them is clean), and
-  the sampler's own pipeline (temperature, top-k, top-p). The row is written
-  before the call goes on, so nothing is cloned. One stashed row per sampling
-  call; for a decode of g tokens that is g rows (the first comes from the
-  extend forward, which emits the first generated token). A prefill-only batch
-  never reaches ``sample``, so a prefill writes no decode row.
+  the sampler's own pipeline (temperature, top-k, top-p). The patch then pairs each
+  row with the actual sampled token and sequence length. With overlap,
+  the scheduler can sample one step beyond the returned sequence.
 
 Files are named ``<kind>_<pid>_<counter>.npz`` -- under tensor parallelism
 every rank runs the patched code with identical post-all-gather logits, so
@@ -259,7 +257,7 @@ def _score_rows(rows):
     return result
 
 
-def _stash(kind: str, rows, counter: list) -> None:
+def _stash(kind: str, rows, counter: list, **metadata) -> None:
     import numpy as np
 
     if not _is_stash_rank():
@@ -267,11 +265,12 @@ def _stash(kind: str, rows, counter: list) -> None:
     counter[0] += 1
     path = os.path.join(STASH_DIR, f"{kind}_{os.getpid()}_{counter[0]:08d}.npz")
     try:
-        np.savez(path, rows=_score_rows(rows.detach()))
+        np.savez(path, rows=_score_rows(rows.detach()), **metadata)
         with open(path + ".done.json", "w", encoding="utf-8") as done:
             json.dump({"kind": kind}, done)
     except Exception as failure:
         _patch_log(f"stash FAILED: {kind}: {type(failure).__name__}: {failure}")
+        raise
 
 
 def _patch_input_logprob(torch, module) -> None:
@@ -358,15 +357,13 @@ def _patch_model_runner(torch, module) -> None:
     original = module.ModelRunner.sample
 
     def sample_with_stash(self, logits_output, forward_batch, *args, **kwargs):
-        try:
-            if forward_batch.return_logprob:
-                probs = torch.log_softmax(
-                    logits_output.next_token_logits.to(torch.float32), dim=-1
-                )
-                _stash("decode", probs, counter)
-        except Exception:
-            pass
-        return original(self, logits_output, forward_batch, *args, **kwargs)
+        if not forward_batch.return_logprob:
+            return original(self, logits_output, forward_batch, *args, **kwargs)
+        probs = torch.log_softmax(logits_output.next_token_logits.float(), dim=-1)
+        tokens = original(self, logits_output, forward_batch, *args, **kwargs)
+        _stash("decode", probs, counter, token=tokens.detach().cpu().numpy(),
+               length=forward_batch.seq_lens.detach().cpu().numpy())
+        return tokens
 
     sample_with_stash._serve_patched = True
     module.ModelRunner.sample = sample_with_stash

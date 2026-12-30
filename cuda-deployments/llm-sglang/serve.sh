@@ -54,6 +54,8 @@ if [[ -z "$PYTHON" ]]; then
   echo "no interpreter with sglang found; set SERVE_SGLANG_PYTHON" >&2
   exit 1
 fi
+# FlashInfer invokes ninja from the engine environment.
+export PATH="$(dirname "$PYTHON"):$PATH"
 echo "[serve] engine python: $PYTHON"
 "$PYTHON" -c "import sglang, torch; print(f'[serve] sglang {sglang.__version__}, torch {torch.__version__}')"
 
