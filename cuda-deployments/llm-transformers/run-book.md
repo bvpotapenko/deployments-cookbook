@@ -8,6 +8,27 @@ a time, whatever many connections are held open.
 The launcher execs `/root/serve-venv/bin/python serve.py` on a fixed path. A
 reader who builds the venv elsewhere edits that line.
 
+When you request CUDA, startup fails if PyTorch cannot initialize CUDA.
+Check that the driver supports the installed PyTorch CUDA runtime.
+
+## Compact scores
+
+When `/info` advertises `"compact_format": "compact-v2"`, include that
+field in a `/score` request to write compact scores. Omit it for the full
+vocabulary. Each compact NumPy row occupies 176 bytes in little-endian order.
+
+| Field | Type | Meaning |
+|---|---|---|
+| ids | 21 int32 | Highest scoring tokens, lower ID first on ties |
+| log_probs | 21 float32 | Log probabilities under the full distribution |
+| tail | float32 | Sum of probabilities for all other tokens |
+| mean | float32 | Mean log probability over the entire vocabulary |
+
+The writer reduces 64 rows at a time on the model device. Only compact
+fields reach host memory for CUDA compact requests. Generation still
+retains the raw logits for each step until writing starts. Float32 sums
+can differ slightly across devices because reduction order varies.
+
 ## Model parameters
 
 The table holds what differs per model. This deployment exposes no per-model
