@@ -1,9 +1,26 @@
 # Run Book: llm-vllm
 
 This deployment serves text models with vLLM 0.33.0. One process serves the
-OpenAI chat surface and the full-vocabulary log-probability surface on one
+OpenAI chat surface and the log-probability surface on one
 port. The full-vocabulary tap is version-pinned, so the server refuses to
 start on any other vllm version.
+
+## Score output
+
+`GET /info` advertises `compact_format` as `compact-v3`. To retain N tokens
+per prefill or decode position, send `"compact_format":"compact-v3"` and
+`"top_k_logprobs":N` in `POST /score`. N must be an integer from 1 through
+the model vocabulary size. Omit both fields for the full float32 matrix.
+Sampling `top_k` has no effect on the output layout.
+
+Each compact row stores N int32 token IDs ranked by decreasing score,
+N original float32 log probabilities, the omitted probability mass and
+the full vocabulary mean log probability. Ties prefer smaller token IDs.
+The row takes `8*N + 8` bytes.
+
+The engine still returns all scores to the adapter for the mean and
+omitted mass. The adapter reduces blocks before writing. The prefill tap
+can still hold full prompt tensors in host memory.
 
 ## Model parameters
 

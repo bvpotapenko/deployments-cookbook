@@ -27,4 +27,4 @@ if [[ -d "$MODEL/hub" ]]; then
   export HF_HUB_OFFLINE=1
 fi
 
-exec /root/serve-venv/bin/python "$HERE/serve.py" --port "$PORT" --model "$MODEL" --device "$DEVICE"
+exec "${SERVE_PYTHON:-/root/serve-venv/bin/python}" "$HERE/serve.py" --port "$PORT" --model "$MODEL" --device "$DEVICE"

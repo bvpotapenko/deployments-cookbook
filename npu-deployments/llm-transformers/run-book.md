@@ -3,9 +3,28 @@
 This deployment serves text models with stock transformers 5.20.2. The stack
 runs on the Ascend 910B through torch_npu 2.10.0 under CANN 9.1.0. One
 process serves an OpenAI-shaped completion and chat route. The same process
-serves a scoring route that streams full-vocabulary float32
+serves a scoring route that streams full or compact float32
 log-probabilities to disk. Requests run strictly one at a time, with no
 batching and no parallel streams.
+
+## Compact scores
+
+When `/info` advertises `"compact_format": "compact-v3"`, include that
+field and `"top_k_logprobs": N` in a `/score` request. N must be an integer
+from one through the vocabulary size. Omit both for full scores. Each
+compact NumPy row occupies 8N + 8 bytes in little-endian order.
+
+| Field | Type | Meaning |
+|---|---|---|
+| ids | N int32 | Highest scoring tokens, lower ID first on ties |
+| log_probs | N float32 | Log probabilities under the full distribution |
+| tail | float32 | Sum of probabilities for all other tokens |
+| mean | float32 | Mean log probability over the entire vocabulary |
+
+The writer reduces 64 rows at a time on the model device. Only compact
+fields reach host memory for NPU compact requests. Generation still
+retains the raw logits for each step until writing starts. Float32 sums
+can differ slightly across devices because reduction order varies.
 
 ## Model parameters
 

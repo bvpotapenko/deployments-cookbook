@@ -105,6 +105,49 @@ BLOCK_ROWS = 256  # one streamed line per block of decode rows: bounded memory, 
 SINKS: dict[str, LogprobsProcessor] = {}
 
 
+COMPACT_FORMAT = "compact-v3"
+
+
+def _top_k_logprobs(body: dict, vocab_size: int) -> int | None:
+    if "compact_format" not in body and "top_k_logprobs" not in body:
+        return None
+    if body.get("compact_format") != COMPACT_FORMAT:
+        raise ValueError(f"compact scores require compact_format={COMPACT_FORMAT}")
+    count = body.get("top_k_logprobs")
+    if type(count) is not int or not 1 <= count <= vocab_size:
+        raise ValueError(f"top_k_logprobs must be an integer in [1, {vocab_size}]")
+    return count
+
+
+def _score_dtype(count: int | None) -> np.dtype:
+    if count is None:
+        return np.dtype("<f4")
+    return np.dtype([
+        ("ids", "<i4", count),
+        ("log_probs", "<f4", count),
+        ("tail", "<f4"),
+        ("mean", "<f4"),
+    ])
+
+
+def _compact_rows(rows: np.ndarray, count: int) -> np.ndarray:
+    """Keep the lowest IDs on ties, including ties at the cutoff."""
+    result = np.empty(len(rows), dtype=_score_dtype(count))
+    for row, target in zip(rows, result):
+        cutoff = np.partition(row, -count)[-count]
+        above = np.flatnonzero(row > cutoff)
+        tied = np.flatnonzero(row == cutoff)
+        ids = np.concatenate((above, tied[:count - len(above)]))
+        ids = ids[np.argsort(-row[ids], kind="stable")]
+        target["ids"] = ids
+        target["log_probs"] = row[ids]
+        target["mean"] = row.mean()
+        omitted = np.exp(row)
+        omitted[ids] = 0
+        target["tail"] = omitted.sum()
+    return result
+
+
 def _install_logprobs_tap() -> None:
     """Stash raw logprob tensors per request instead of building Logprob dicts.
 
@@ -167,15 +210,36 @@ def _scatter_full_vocab(token_ids, logprobs, vocab_size: int) -> np.ndarray:
     return out
 
 
-def _prompt_rows(processor: LogprobsProcessor, vocab_size: int) -> np.ndarray:
-    """The stashed prompt tensors as one [rows, vocab_size] float32 array."""
-    if not processor.serve_prompt_tensors:
-        raise RuntimeError("the engine produced no prompt logprobs at all")
-    token_ids = np.concatenate(
-        [t.logprob_token_ids.numpy() for t in processor.serve_prompt_tensors]
+def _score_file(out_dir: Path, rows: int, vocab_size: int, count: int | None) -> np.memmap:
+    shape = (rows, vocab_size) if count is None else (rows,)
+    return np.lib.format.open_memmap(
+        out_dir / "log_probs.npy", mode="w+", dtype=_score_dtype(count), shape=shape
     )
-    logprobs = np.concatenate([t.logprobs.numpy() for t in processor.serve_prompt_tensors])
-    return _scatter_full_vocab(token_ids, logprobs, vocab_size)
+
+
+def _write_block(target: np.ndarray, offset: int, rows: np.ndarray, count: int | None) -> int:
+    _check_well_formed(rows)
+    stop = offset + len(rows)
+    target[offset:stop] = rows if count is None else _compact_rows(rows, count)
+    return stop
+
+
+def _write_prompt(processor, out_dir: Path, expected: int, vocab_size: int, count: int | None):
+    """Write the requested layout in blocks without assembling another full prompt."""
+    tensors = processor.serve_prompt_tensors
+    rows = sum(len(chunk.logprob_token_ids) for chunk in tensors)
+    if rows != expected or not rows:
+        raise ValueError(f"prefill produced {rows} rows, expected {expected}")
+    target = _score_file(out_dir, rows, vocab_size, count)
+    written = 0
+    for chunk in tensors:
+        ids = chunk.logprob_token_ids.numpy()
+        scores = chunk.logprobs.numpy()
+        for start in range(0, len(ids), BLOCK_ROWS):
+            block = slice(start, start + BLOCK_ROWS)
+            values = _scatter_full_vocab(ids[block], scores[block], vocab_size)
+            written = _write_block(target, written, values, count)
+    target.flush()
 
 
 def _decode_rows(entries: list, vocab_size: int) -> np.ndarray:
@@ -187,16 +251,6 @@ def _decode_rows(entries: list, vocab_size: int) -> np.ndarray:
         [np.asarray(entry.logprobs, dtype=np.float32) for entry in entries]
     )
     return _scatter_full_vocab(token_ids, logprobs, vocab_size)
-
-
-def _check_prefill_rows(log_probs: np.ndarray, input_ids: list[int]) -> None:
-    rows = int(log_probs.shape[0])
-    expected = len(input_ids) - 1
-    if rows != expected:
-        raise ValueError(
-            f"prefill produced {rows} rows for {len(input_ids)} ids; the contract is "
-            "exactly len(input_ids) - 1 (BOS insertion or a chat template shifts rows)"
-        )
 
 
 def _check_well_formed(log_probs: np.ndarray) -> None:
@@ -268,7 +322,7 @@ def _line(message: dict) -> str:
     return json.dumps(message) + "\n"
 
 
-async def _score(engine, body: dict, vocab_size: int) -> dict:
+async def _score(engine, body: dict, vocab_size: int, count: int | None) -> dict:
     """A prefill answer: one forward pass, both files written, one JSON back."""
     if body["mode"] != "prefill":
         raise ValueError(f"unknown mode {body['mode']!r}; the contract names prefill and decode")
@@ -298,11 +352,7 @@ async def _score(engine, body: dict, vocab_size: int) -> dict:
 
     # prefill samples nothing that counts; the engine generates one token
     # to close the request and that token is discarded
-    log_probs = _prompt_rows(processor, vocab_size)
-    _check_prefill_rows(log_probs, input_ids)
-    _check_well_formed(log_probs)
-
-    np.save(out_dir / "log_probs.npy", np.ascontiguousarray(log_probs), allow_pickle=False)
+    _write_prompt(processor, out_dir, len(input_ids) - 1, vocab_size, count)
     np.save(
         out_dir / "input_ids.npy",
         np.ascontiguousarray(np.asarray(input_ids, dtype=np.int32)),
@@ -311,13 +361,13 @@ async def _score(engine, body: dict, vocab_size: int) -> dict:
     return {
         "prompt_id": body["prompt_id"],
         "files": {"log_probs": "log_probs.npy", "input_ids": "input_ids.npy"},
-        "n_positions": int(log_probs.shape[0]),
+        "n_positions": len(input_ids) - 1,
         "vocab_size": vocab_size,
         "output_ids": [],
     }
 
 
-async def _decode_stream(engine, body: dict, vocab_size: int):
+async def _decode_stream(engine, body: dict, vocab_size: int, count: int | None):
     """A decode answered in JSON lines: one per block of rows as it lands, the result last.
 
     The engine's per-step tensors are drained while the request runs,
@@ -337,12 +387,8 @@ async def _decode_stream(engine, body: dict, vocab_size: int):
     out_dir.mkdir(parents=True, exist_ok=True)
     request_id = f"{SCORE_PREFIX}{uuid.uuid4().hex}"
     params = _sampling_params(body, vocab_size)
-    log_probs = np.lib.format.open_memmap(
-        out_dir / "log_probs.npy", mode="w+", dtype=np.float32,
-        shape=(max_new_tokens, vocab_size),
-    )
+    log_probs = _score_file(out_dir, max_new_tokens, vocab_size, count)
     processor = None
-    consumed = 0
     written = 0
     try:
         final = None
@@ -353,16 +399,12 @@ async def _decode_stream(engine, body: dict, vocab_size: int):
             processor = processor or SINKS.get(request_id)
             while (
                 processor is not None
-                and len(processor.serve_sample_lists) - consumed >= BLOCK_ROWS
+                and len(processor.serve_sample_lists) >= BLOCK_ROWS
             ):
-                block = _decode_rows(
-                    processor.serve_sample_lists[consumed:consumed + BLOCK_ROWS], vocab_size
-                )
-                _check_well_formed(block)
-                log_probs[written:written + block.shape[0]] = block
-                written += block.shape[0]
-                consumed += BLOCK_ROWS
-                yield _line({"block": consumed // BLOCK_ROWS - 1, "rows": written})
+                block = _decode_rows(processor.serve_sample_lists[:BLOCK_ROWS], vocab_size)
+                del processor.serve_sample_lists[:BLOCK_ROWS]
+                written = _write_block(log_probs, written, block, count)
+                yield _line({"block": (written - 1) // BLOCK_ROWS, "rows": written})
         if final is None or not final.finished:
             yield _line(
                 {"error": "RuntimeError",
@@ -370,18 +412,16 @@ async def _decode_stream(engine, body: dict, vocab_size: int):
             )
             return
         processor = processor or SINKS.pop(request_id, None)
-        if processor is None or not processor.serve_sample_lists:
+        if processor is None or (not written and not processor.serve_sample_lists):
             yield _line(
                 {"error": "RuntimeError",
                  "detail": "no logprob tap for the request; the V1 LogprobsProcessor patch did not run"}
             )
             return
-        if len(processor.serve_sample_lists) > consumed:
-            block = _decode_rows(processor.serve_sample_lists[consumed:], vocab_size)
-            _check_well_formed(block)
-            log_probs[written:written + block.shape[0]] = block
-            written += block.shape[0]
-            yield _line({"block": consumed // BLOCK_ROWS, "rows": written})
+        if processor.serve_sample_lists:
+            block = _decode_rows(processor.serve_sample_lists, vocab_size)
+            written = _write_block(log_probs, written, block, count)
+            yield _line({"block": (written - 1) // BLOCK_ROWS, "rows": written})
         output_ids = [int(token) for token in final.outputs[0].token_ids]
         if written != len(output_ids) or (not allow_eos and written != max_new_tokens):
             yield _line(
@@ -525,12 +565,13 @@ def _register_serve_routes(app, engine, vocab_size: int, info: dict) -> None:
     async def serve_score(request: Request):
         try:
             body = await request.json()
+            count = _top_k_logprobs(body, vocab_size)
             if body.get("mode") == "decode":
                 return StreamingResponse(
-                    _decode_stream(engine, body, vocab_size),
+                    _decode_stream(engine, body, vocab_size, count),
                     media_type="application/x-ndjson",
                 )
-            return JSONResponse(await _score(engine, body, vocab_size))
+            return JSONResponse(await _score(engine, body, vocab_size, count))
         except Exception as failure:  # any failure is the deployment's answer
             return JSONResponse(
                 {"error": type(failure).__name__, "detail": str(failure)},
@@ -587,6 +628,7 @@ def main() -> int:
             model_config = engine.vllm_config.model_config
             info = {
                 "contract_version": CONTRACT_VERSION,
+                "compact_format": COMPACT_FORMAT,
                 "model_id": model_id,
                 "model_revision": model_revision,
                 "tokenizer_id": model_id,

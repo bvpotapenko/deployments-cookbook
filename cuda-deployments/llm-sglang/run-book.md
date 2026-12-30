@@ -1,11 +1,28 @@
 # Run Book: llm-sglang
 
 This deployment serves text models with SGLang 0.5.23. One process serves the
-OpenAI chat surface and the full-vocabulary log-probability surface on one
-port. A patch layer (`sitecustomize.py`) stashes the full-vocabulary float32
+OpenAI chat surface and the log-probability surface on one
+port. A patch layer (`sitecustomize.py`) stashes full or compact
 log-softmax rows of the raw logits at engine-internal entry points, so the
 reported rows are pre-sampler. The launcher installs the patch layer into the
 engine venv, so every engine worker loads it.
+
+## Score output
+
+`GET /info` advertises `compact_format` as `compact-v3`. To retain N tokens
+per prefill or decode position, send `"compact_format":"compact-v3"` and
+`"top_k_logprobs":N` in `POST /score`. N must be an integer from 1 through
+the model vocabulary size. Omit both fields for the full float32 matrix.
+Sampling `top_k` has no effect on the output layout.
+
+Each compact row stores N int32 token IDs ranked by decreasing score,
+N original float32 log probabilities, the omitted probability mass and
+the full vocabulary mean log probability. Ties prefer smaller token IDs.
+The row takes `8*N + 8` bytes.
+
+The scheduler reduces scores on the device before writing the stash.
+One score request owns the stash directory at a time. Start one server
+per stash directory. Restart with the updated launcher and patch together.
 
 ## Model parameters
 
@@ -166,7 +183,7 @@ request pays no compile and graph costs.
 | `SERVE_SGLANG_DTYPE` | engine auto | compute dtype. `auto` maps a float32 checkpoint to float16; set `bfloat16` to match a bfloat16 reference. |
 | `SERVE_SGLANG_MEM_FRACTION` | `0.45` | engine `mem_fraction_static`. Set it explicitly. The engine's own heuristic can go negative with chunked prefill off, and the fraction must cover the per-card weights. |
 | `SERVE_SGLANG_MAX_PREFILL_TOKENS` | `8192` | engine `max_prefill_tokens`. The engine rejects a prompt longer than the window. |
-| `SERVE_SGLANG_STASH_DIR` | `/scratch/serve-sglang-stash`, else `/tmp/serve-sglang-stash` | where the patch layer writes the full-vocabulary float32 rows. The server collects and deletes them per request. |
+| `SERVE_SGLANG_STASH_DIR` | `/scratch/serve-sglang-stash`, else `/tmp/serve-sglang-stash` | where the patch layer writes the requested score rows. The server collects and deletes them per request. |
 
 ## Models
 

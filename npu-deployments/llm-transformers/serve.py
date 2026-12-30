@@ -15,7 +15,6 @@ from http import HTTPStatus
 from importlib import metadata
 from pathlib import Path
 from threading import Lock, Thread
-from typing import Any
 from uuid import uuid4
 
 import numpy as np
@@ -181,10 +180,43 @@ def fail(message: str):
     raise SystemExit(1)
 
 
-def log_softmax(logits: torch.Tensor, vocab_size: int) -> np.ndarray:
-    """Float32 log-softmax over the configured vocabulary, sliced of any padding."""
-    rows = torch.log_softmax(logits[:, :vocab_size].float(), dim=-1)
-    return np.ascontiguousarray(rows.cpu().numpy(), dtype=np.float32)
+COMPACT_FORMAT = "compact-v3"
+
+
+def _top_k_logprobs(body: dict, vocab_size: int) -> int | None:
+    if "compact_format" not in body and "top_k_logprobs" not in body:
+        return None
+    if body.get("compact_format") != COMPACT_FORMAT:
+        raise ValueError(f"compact scores require compact_format={COMPACT_FORMAT}")
+    count = body.get("top_k_logprobs")
+    if type(count) is not int or not 1 <= count <= vocab_size:
+        raise ValueError(f"top_k_logprobs must be an integer in [1, {vocab_size}]")
+    return count
+
+
+def _score_dtype(count: int | None) -> np.dtype:
+    if count is None:
+        return np.dtype("<f4")
+    return np.dtype([
+        ("ids", "<i4", count),
+        ("log_probs", "<f4", count),
+        ("tail", "<f4"),
+        ("mean", "<f4"),
+    ])
+
+
+def _compact_rows(rows, count):
+    """Rank on device and transfer the retained scores and two reductions."""
+    result = np.empty(len(rows), dtype=_score_dtype(count))
+    ids = torch.argsort(rows, dim=1, descending=True, stable=True)[:, :count]
+    scores = rows.gather(1, ids)
+    omitted = rows.exp()
+    omitted.scatter_(1, ids, 0)
+    result["ids"] = ids.int().cpu().numpy()
+    result["log_probs"] = scores.cpu().numpy()
+    result["tail"] = omitted.sum(dim=1).cpu().numpy()
+    result["mean"] = rows.mean(dim=1).cpu().numpy()
+    return result
 
 
 SAMPLING_FIELDS = ("temperature", "top_p", "top_k", "min_p", "repetition_penalty", "presence_penalty")
@@ -213,19 +245,25 @@ def resolve_sampling(sampling: dict) -> dict:
     }
 
 
-def write_log_probs(logits: torch.Tensor, out_dir: Path, n_rows: int, vocab_size: int) -> None:
-    """Stream the log-softmax rows into log_probs.npy at its final shape.
-
-    """
+def write_log_probs(
+    logits: torch.Tensor | tuple[torch.Tensor, ...], out_dir: Path,
+    vocab_size: int, count: int | None,
+) -> int:
+    """Write prompt rows or generated steps in bounded blocks."""
+    n_rows = len(logits)
     array = np.lib.format.open_memmap(
-        out_dir / "log_probs.npy", mode="w+", dtype=np.float32, shape=(n_rows, vocab_size)
+        out_dir / "log_probs.npy", mode="w+", dtype=_score_dtype(count),
+        shape=(n_rows,) if count else (n_rows, vocab_size),
     )
     for start in range(0, n_rows, WRITE_CHUNK):
         stop = min(start + WRITE_CHUNK, n_rows)
-        chunk = torch.log_softmax(logits[start:stop, :vocab_size].float(), dim=-1)
-        array[start:stop] = chunk.cpu().numpy()
+        batch = logits[start:stop]
+        if not isinstance(batch, torch.Tensor):
+            batch = torch.cat(batch, dim=0)
+        chunk = torch.log_softmax(batch[:, :vocab_size].float(), dim=-1)
+        array[start:stop] = _compact_rows(chunk, count) if count else chunk.cpu().numpy()
     array.flush()
-    del array
+    return n_rows
 
 
 async def main():
@@ -277,6 +315,7 @@ async def main():
     parameter = next(model.parameters())
     info = {
         "contract_version": 1,
+        "compact_format": COMPACT_FORMAT,
         "model_id": model_id,
         "model_revision": model_revision,
         "tokenizer_id": str(tokenizer.name_or_path),
@@ -330,7 +369,7 @@ async def main():
             generated = out.sequences[0, ids.shape[1] :].tolist()
             if not want_logits:
                 return generated, None
-            return generated, torch.cat(list(out.logits), dim=0)
+            return generated, out.logits
 
     def generate_stream(streamer: TextIteratorStreamer, *request):
         try:
@@ -339,40 +378,37 @@ async def main():
             streamer.on_finalized_text("", stream_end=True)
             raise
 
-    def prefill(prompt_ids: list[int], out_dir: Path) -> int:
+    def prefill(prompt_ids: list[int], out_dir: Path, count: int | None) -> int:
         with compute:
             ids = torch.tensor([prompt_ids], dtype=torch.long, device=device)
             with torch.no_grad():
                 logits = model(input_ids=ids, attention_mask=torch.ones_like(ids)).logits[0]
-            rows = logits[:-1]
-            write_log_probs(rows, out_dir, int(rows.shape[0]), vocab_size)
-            return int(rows.shape[0])
+            return write_log_probs(logits[:-1], out_dir, vocab_size, count)
 
     def decode(prompt_ids: list[int], max_new_tokens: int, seed: int, sampling: dict):
         generated, logits = generate_ids(prompt_ids, max_new_tokens, seed, sampling, min_new_tokens=max_new_tokens)
-        rows = log_softmax(logits, vocab_size)
         consumed = [*prompt_ids, *generated]
         text = tokenizer.decode(generated, skip_special_tokens=True)
-        return rows, consumed, generated, text
+        return logits, consumed, generated, text
 
     @route(SCORE)
     def score(body: dict) -> dict:
+        count = _top_k_logprobs(body, vocab_size)
         prompt_ids = [int(token) for token in body["input_ids"]]
         out_dir = Path(body["out_dir"])
         out_dir.mkdir(parents=True, exist_ok=True)
         if body["mode"] == PREFILL:
             # sampling is carried but ignored: prefill is teacher forced
-            n_rows = prefill(prompt_ids, out_dir)
+            n_rows = prefill(prompt_ids, out_dir, count)
             consumed, output_ids, text = prompt_ids, [], None
         else:
-            rows, consumed, output_ids, text = decode(
+            logits, consumed, output_ids, text = decode(
                 prompt_ids,
                 int(body["max_new_tokens"]),
                 int(body.get("seed", DEFAULT_SEED)),
                 resolve_sampling(body.get("sampling") or {}),
             )
-            n_rows = int(rows.shape[0])
-            np.save(out_dir / "log_probs.npy", rows, allow_pickle=False)
+            n_rows = write_log_probs(logits, out_dir, vocab_size, count)
         np.save(out_dir / "input_ids.npy", np.asarray(consumed, dtype=np.int32), allow_pickle=False)
         if text is not None:
             (out_dir / "text.txt").write_text(text, encoding=UTF8)

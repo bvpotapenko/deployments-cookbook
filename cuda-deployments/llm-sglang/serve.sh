@@ -108,7 +108,7 @@ export TRANSFORMERS_OFFLINE=1
 # before sglang starts, hence PYTHONPATH ahead of anything else.
 export PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}"
 
-# Where the full-vocab log-softmax stashes land. /scratch is the contract's
+# Where the score stashes land. /scratch is the contract's
 # writable directory; fall back to a temp dir when it does not exist. The
 # patch layer resolves the same default in the scheduler processes, whose
 # environment sglang replaces.
