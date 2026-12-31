@@ -12,3 +12,13 @@ SERVE_DTYPE=float32 /usr/local/python3.12.16/bin/python3.12 self_check.py \
 ```
 
 To serve directly in that image, run `SERVE_DTYPE=float32 ./serve.sh --port 8090 --model /model --device npu`. The launcher initializes CANN before importing Torch. The server exposes `GET /info`, `POST /infer`, and `POST /score`. Decode generates seven greedy actions using a KV cache. Prefill scores the image, prompt and supplied actions together with `use_cache=False`. Requesting seven rows returns the seven distributions that predict those action IDs, including the first action predicted by the last prompt position.
+
+## Loading an implementation package
+
+Place `adapters/submission.py` beside `serve.py` and put the package in
+`candidate/` beside them. An absent or empty directory starts the stock
+implementation. A nonempty directory must contain `run_inference.py`.
+
+Implement `Policy(model_dir, device, unnorm_key)` with the same interface as
+`openvla.Policy`. The server uses this instance for warmup, actions and
+token scores. Its model and tokenizer also supply the server metadata.
