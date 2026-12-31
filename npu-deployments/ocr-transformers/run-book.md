@@ -205,3 +205,16 @@ curl -s http://127.0.0.1:8090/info | python3 -m json.tool
 
 Any image serves the scoring route, and one wider or taller than 768 px also
 exercises the crop path.
+
+## Loading an implementation package
+
+Place `adapters/submission.py` beside `serve.py` and put the package in
+`candidate/` beside them. An absent or empty directory starts the stock
+implementation. A nonempty directory must contain `run_inference.py`.
+
+Implement `load_model(*, weights, device, dtype, attention)`. The server
+passes a checkpoint Path, a device string, a torch dtype and an attention
+backend. Return the model and processor as a pair. The model must expose
+`config.text_config.vocab_size` and support the forward and generation
+calls in `serve.py`. The processor provides `image_processor` and `tokenizer`.
+The native loader's tensor checks apply only to the stock model.

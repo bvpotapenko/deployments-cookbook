@@ -558,6 +558,11 @@ def main() -> int:
     _install_logprobs_tap()
     model_id, model_revision = _resolve_identity(cli.model)
     args = _openai_args(cli.model, cli.device, cli.port, model_id)
+    candidate = Path(__file__).resolve().parent / "candidate"
+    if candidate.exists() and any(candidate.iterdir()):
+        from submission import configure_vllm
+
+        configure_vllm(candidate, args)
     app = build_app(args)
     _register_serve_any_model(app, model_id)
 

@@ -319,7 +319,7 @@ def main():
     weights, name = resolve_weights(args.model)
     model_id, model_revision = snapshot_identity(weights, name)
     candidate = Path(__file__).resolve().parent / "candidate"
-    if candidate.is_dir():
+    if candidate.exists() and any(candidate.iterdir()):
         from loader import load_model
         model, tokenizer = load_model(
             submission_dir=candidate,

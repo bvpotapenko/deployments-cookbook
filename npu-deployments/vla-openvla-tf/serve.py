@@ -206,7 +206,13 @@ def main() -> None:
     if args.device.split(":")[0] == "npu" and torch_npu is None:
         raise RuntimeError("serving on Ascend requires torch_npu")
     model_dir = checkpoint(args.model)
-    policy = Policy(model_dir, args.device, UNNORM_KEY)
+    candidate = Path(__file__).resolve().parent / "candidate"
+    policy_type = Policy
+    if candidate.exists() and any(candidate.iterdir()):
+        from submission import import_submission
+
+        policy_type = import_submission(candidate).Policy
+    policy = policy_type(model_dir, args.device, UNNORM_KEY)
     frame = Image.new("RGB", (224, 224))
     policy(frame, "warm up")
     task = "put the eggplant in the basket and then close the drawer all the way"

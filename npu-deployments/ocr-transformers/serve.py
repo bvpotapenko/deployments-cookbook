@@ -86,9 +86,7 @@ import numpy as np
 import torch
 from transformers import set_seed
 
-from native_config import build_config
-from native_load import load_native, snapshot_identity
-from native_processor import build_processor, load_image
+from ocr_io import load_image, snapshot_identity
 
 HOST = "127.0.0.1"
 INFO = "/info"
@@ -252,14 +250,26 @@ def main():
 
     if not (Path(args.model) / "config.json").is_file():
         fail(f"{args.model} holds no config.json; this deployment loads a checkpoint directory")
-    cfg = build_config(args.model)
-    # The device's dtype and attention reach the loader through the config,
-    # the two fields from_pretrained would set from its own keyword
-    # arguments.
-    cfg.dtype = dtype
-    cfg._attn_implementation = attention
-    model, report = load_native(args.model, cfg)
-    processor = build_processor(args.model)
+    candidate = Path(__file__).resolve().parent / "candidate"
+    if candidate.exists() and any(candidate.iterdir()):
+        from submission import import_submission
+
+        entry = import_submission(candidate)
+        model, processor = entry.load_model(
+            weights=Path(args.model), device=device, dtype=dtype, attention=attention
+        )
+        cfg = model.config
+        report = {"revision": snapshot_identity(args.model)[1], "source": "candidate"}
+    else:
+        from native_config import build_config
+        from native_load import load_native
+        from native_processor import build_processor
+
+        cfg = build_config(args.model)
+        cfg.dtype = dtype
+        cfg._attn_implementation = attention
+        model, report = load_native(args.model, cfg)
+        processor = build_processor(args.model)
     # The loader owns what it built; the device is this server's own concern,
     # and the move is a no-op when the loader already placed and cast the
     # weights.
@@ -281,7 +291,7 @@ def main():
         "driver_version": ascend_version(DRIVER_VERSION_FILE),
         "toolkit_version": ascend_version(TOOLKIT_VERSION_FILE, TOOLKIT_LATEST_DIR),
         "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        # What load_native loaded and checked, stamped verbatim.
+        # Only the native loader supplies a tensor verification report.
         "load_report": report,
     }
     print(f"[ocr-deepseek-ocr-2] serving on {HOST}:{args.port}: {info}", flush=True)

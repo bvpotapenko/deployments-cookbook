@@ -54,12 +54,14 @@ import math
 import sys
 from pathlib import Path
 
-from PIL import Image, ImageOps
+from PIL import Image
 from transformers import TokenizersBackend
 from transformers.models.deepseek_ocr2.image_processing_pil_deepseek_ocr2 import (
     DeepseekOcr2ImageProcessorPil,
 )
 from transformers.models.deepseek_ocr2.processing_deepseek_ocr2 import DeepseekOcr2Processor
+
+from ocr_io import load_image
 
 IMAGE_TOKEN_ID = 128815
 GLOBAL_SIZE = 1024  # the padded global view, reference BASE_SIZE
@@ -73,12 +75,6 @@ PAD_COLOR = (127, 127, 127)  # int(0.5 * 255) per channel, as the reference pads
 TEMPLATE = "<image>\nFree OCR."  # the checkpoint's plain sft format; its recipe adds BOS
 GLOBAL_QUERIES = (GLOBAL_SIZE // PATCH_SIZE // DOWNSAMPLE) ** 2  # 256
 TILE_QUERIES = (MAX_SINGLE_VIEW // PATCH_SIZE // DOWNSAMPLE) ** 2  # 144
-
-
-def load_image(path):
-    """The checkpoint's own decode: EXIF rotation, then RGB (its load_image and load_pil_images)."""
-    with Image.open(path) as opened:
-        return ImageOps.exif_transpose(opened).convert("RGB")
 
 
 def build_processor(dir):
