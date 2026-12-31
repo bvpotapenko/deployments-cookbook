@@ -6,7 +6,7 @@ import argparse, base64, json, os, shutil, signal, socket, struct, subprocess, s
 import urllib.error, urllib.request, zlib
 from pathlib import Path
 import numpy as np
-from transformers import AutoTokenizer
+from transformers import TokenizersBackend
 HOST = "127.0.0.1"
 LOAD_TIMEOUT_S = 900  # the contract's startup timeout
 REQUEST_TIMEOUT_S = 600  # the longest silence one request may keep
@@ -40,7 +40,7 @@ def write_png(path):
     path.write_bytes(png)
 def template_ids(model):
     """Build BOS, the image placeholder, and the plain OCR instruction from the model tokenizer."""
-    tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True, local_files_only=True)
+    tokenizer = TokenizersBackend.from_pretrained(model, local_files_only=True)
     image = tokenizer.convert_tokens_to_ids("<image>")
     if tokenizer.bos_token_id is None or image is None or image == tokenizer.unk_token_id:
         raise ValueError("model tokenizer has no BOS token or <image> token")
