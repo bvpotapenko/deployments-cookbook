@@ -968,6 +968,11 @@ def main() -> int:
     model_id, model_revision = _resolve_identity(cli.model)
     here = str(Path(__file__).resolve().parent)
     args = _openai_args(cli.model, cli.device, cli.port, model_id, here)
+    candidate = Path(__file__).resolve().parent / "candidate"
+    if candidate.exists() and any(candidate.iterdir()):
+        from submission import configure_vllm
+
+        configure_vllm(candidate, args)
     app = build_app(args, supported_tasks=SUPPORTED_TASKS)
 
     async def run() -> None:

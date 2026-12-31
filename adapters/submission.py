@@ -19,3 +19,17 @@ def import_submission(submission_dir: Path, filename: str = "run_inference.py"):
     module = module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def configure_vllm(submission_dir: Path, args) -> None:
+    """Apply an implementation package to the same engine that handles both routes."""
+    entry = import_submission(submission_dir)
+    fixed = {
+        name: getattr(args, name, None)
+        for name in ("model", "tokenizer", "device", "dtype", "host", "port")
+    }
+    if entry.configure(args) is not None:
+        raise TypeError("configure(args) must edit the supplied namespace in place")
+    for name, value in fixed.items():
+        if getattr(args, name, None) != value:
+            raise ValueError(f"configure(args) changed the fixed {name} setting")

@@ -27,6 +27,23 @@ The engine still returns all scores to the adapter for the mean and
 omitted mass. The adapter reduces blocks before writing. The prefill tap
 can still hold full prompt tensors in host memory.
 
+## Optional tuning package
+
+Copy `adapters/submission.py` beside `serve.py` and put your implementation
+in `candidate/run_inference.py`. The server calls `configure(args)` once
+before creating the app and engine. This example sets the maximum number
+of simultaneous sequences.
+
+```python
+def configure(args):
+    args.max_num_seqs = 8
+```
+
+Edit the vLLM namespace in place. Keep the model, tokenizer, device,
+dtype, host and port unchanged. Scoring and chat use one engine. An absent or
+empty `candidate/` starts the stock server. A nonempty directory must
+contain the hook.
+
 ## Model parameters
 
 The table holds the launch parameters per model. Every value not named stays
